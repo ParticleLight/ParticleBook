@@ -88,6 +88,11 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    // CBR（RAR 漫画）解包：纯 Java，Android 可用；UnRAR license（禁止用其重造 RAR 压缩器）。
+    // 首次需要在线拉取，之后走本机 Gradle 缓存；slf4j-nop 只为压掉无绑定时的告警。
+    implementation("com.github.junrar:junrar:7.5.5")
+    implementation("org.slf4j:slf4j-api:1.7.36")
+    implementation("org.slf4j:slf4j-nop:1.7.36")
     // JVM 单测：Gradle 9 发行版不再自带 junit jar，改用正式坐标（首次在线拉一次，之后走离线缓存）
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
