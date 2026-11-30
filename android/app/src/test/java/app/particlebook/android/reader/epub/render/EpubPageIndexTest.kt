@@ -88,7 +88,8 @@ class EpubPageIndexTest {
         assertEquals(0, EpubPageIndex.clampPage(-1, 3))
         assertEquals(2, EpubPageIndex.clampPage(99, 3))
         assertEquals(0, EpubPageIndex.clampPage(1, 0))
-        assertEquals(0.5f, EpubPageIndex.percent(1, 2, 0, 2), 0.0001f)
-        assertEquals(0.75f, EpubPageIndex.percent(1, 2, 1, 2), 0.0001f)
+        assertEquals(0.25f, EpubPageIndex.percent(0, 2, 0, 2), 0.0001f)
+        assertEquals(0.75f, EpubPageIndex.percent(1, 2, 0, 2), 0.0001f)
+        assertEquals(1f, EpubPageIndex.percent(1, 2, 1, 2), 0.0001f)
     }
 }

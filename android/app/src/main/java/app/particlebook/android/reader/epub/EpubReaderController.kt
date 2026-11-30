@@ -41,6 +41,27 @@ class EpubReaderController private constructor(
     val book: EpubBook
         get() = parser.book
 
+    /**
+     * EPUB 主线章（linear=true）在原始 spine 中的下标。
+     * 整本全是 linear=false 时退回全 spine，保证仍能算出有意义的全书比例。
+     * 该集合在 controller 生命周期内只算一次；不改变 [book] 的导航/spine 内容。
+     */
+    private val mainlineChapters: List<Int> = book.spine.indices
+        .filter { book.spine[it].linear }
+        .ifEmpty { book.spine.indices.toList() }
+    private val mainlineCount: Int = mainlineChapters.size
+    private val mainlineOrdinalByChapter: Map<Int, Int> =
+        mainlineChapters.withIndex().associate { it.value to it.index }
+    private val mainlinePrecedingCounts: Map<Int, Int> = run {
+        val counts = HashMap<Int, Int>(book.spine.size)
+        var preceding = 0
+        for (index in book.spine.indices) {
+            counts[index] = preceding
+            if (mainlineOrdinalByChapter.containsKey(index)) preceding++
+        }
+        counts
+    }
+
     val toc: List<EpubTocEntry>
         get() = book.toc
 
@@ -99,7 +120,7 @@ class EpubReaderController private constructor(
     val pageCount: Int
         get() = currentLayout?.pageCount ?: 0
 
-    /** 当前章 + 页的全局阅读进度；没有布局时退化为按章进度。 */
+    /** 当前章 + 页的全书页末进度；没有布局时返回 0（未知全书位置）。 */
     val percent: Float
         get() = percentAt(currentPageIndex)
 
@@ -149,7 +170,9 @@ class EpubReaderController private constructor(
         val key = LayoutKey(currentChapterIndex, config)
         val layout = layoutCache[key] ?: engine.layout(chapter, config).also { layoutCache[key] = it }
         // 只有真的换了布局实例才推进代次：同 config 命中 LRU 时页界没变，缓存继续有效。
-        if (layout !== currentLayout) layoutRevision++
+        if (layout !== currentLayout) {
+            layoutRevision++
+        }
         currentLayout = layout
         currentConfig = config
         currentPageIndex = currentPageIndex.coerceIn(0, max(0, layout.pageCount - 1))
@@ -242,14 +265,40 @@ class EpubReaderController private constructor(
         )
     }
 
-    /** 章内页所属的全局进度；页起点语义（第一页为章起点）。 */
+    /**
+     * 全书页末比例；[chapterIndex] 是原始 spine 下标。
+     *
+     * 主线章：按主线序号/主线章数换算；
+     * 非主线章（封面、附录等）：取之前主线章数/主线章数（封面前为 0，末尾附录为 1）。
+     * 0 页章（标题/分隔符之外没有可见正文）没有页号：[pageIndex] 被忽略，主线末章算整本读完（1.0），
+     * 其它空章取该章起点，非主线空章仍按所在主线边界计——空章不会把中间章节误判成已读完。
+     * 非法章节、负页数、非空章的越界页返回 null。返回值是 Double；主线末章末页为 1.0，
+     * 非主线页沿用其所处主线边界的比例。
+     */
+    fun bookFractionAt(
+        chapterIndex: Int,
+        pageIndex: Int,
+        pageCount: Int,
+    ): Double? {
+        if (chapterIndex !in book.spine.indices) return null
+        if (pageCount < 0) return null
+        if (pageCount > 0 && pageIndex !in 0 until pageCount) return null
+        if (mainlineCount <= 0) return null
+
+        val ordinal = mainlineOrdinalByChapter[chapterIndex]
+        if (ordinal != null) {
+            return EpubBookProgress.readFraction(ordinal, mainlineCount, pageIndex, pageCount)
+        }
+        val preceding = mainlinePrecedingCounts[chapterIndex] ?: return null
+        return (preceding.toDouble() / mainlineCount.toDouble()).coerceIn(0.0, 1.0)
+    }
+
+    /** 当前章 + 页的全书页末进度（Float 旧外观）；新 UI 应优先用 [bookFractionAt]。 */
     fun percentAt(pageIndex: Int): Float {
-        val spineCount = book.spine.size
-        if (spineCount <= 0) return 0f
         val pages = pageCount
-        val fraction = if (pages <= 0) 0f else
-            (pageIndex.coerceIn(0, pages - 1).toFloat() / pages.toFloat())
-        return ((currentChapterIndex + fraction) / spineCount).coerceIn(0f, 1f)
+        if (pages <= 0) return 0f
+        val safePage = pageIndex.coerceIn(0, pages - 1)
+        return EpubBookProgress.legacyPercent(bookFractionAt(currentChapterIndex, safePage, pages))
     }
 
     /** 页内可选中文本；多个块之间用换行连接，便于选区偏移稳定。 */
@@ -446,9 +495,9 @@ class EpubReaderController private constructor(
 
     /** 重建整页文本映射；只在缓存未命中时执行，块数 × 页内片段数的线性查找都在这里。 */
     private fun buildPageTextMap(pageIndex: Int): PageTextMap? {
-        val page = pageAtPage(pageIndex) ?: return null
         val layout = currentLayout ?: return null
         val chapter = currentChapter ?: return null
+        val page = layout.pages.getOrNull(pageIndex) ?: return null
         pageTextMapBuildsForTest++
         val segments = ArrayList<PageTextSegment>()
         val builder = StringBuilder()

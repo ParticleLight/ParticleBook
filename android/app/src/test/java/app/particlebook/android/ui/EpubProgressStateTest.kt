@@ -1,5 +1,6 @@
 package app.particlebook.android.ui
 
+import app.particlebook.android.data.ProgressSnapshot
 import app.particlebook.android.reader.ReaderLocator
 import app.particlebook.android.reader.epub.EpubBlock
 import app.particlebook.android.reader.epub.EpubCharLineMetrics
@@ -17,8 +18,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EpubProgressStateTest {
-    private fun visible(chapter: String = "chapter0.xhtml", page: Int = 2, pages: Int = 12) =
-        EpubVisibleProgress(ReaderLocator.Epub(chapter, page * 3, page * 40), page, pages)
+    private fun visible(
+        chapter: String = "chapter0.xhtml",
+        page: Int = 2,
+        pages: Int = 12,
+        bookFraction: Double? = null,
+    ) = EpubVisibleProgress(
+        ReaderLocator.Epub(chapter, page * 3, page * 40),
+        page,
+        pages,
+        bookFraction,
+    )
 
     private fun restore(raw: String?, page: Int? = 2, chapter: Int? = 0): EpubProgressRestore =
         EpubProgressRestore.from(raw, ReaderLocator.decode(raw), page) { chapter }
@@ -296,5 +306,257 @@ class EpubProgressStateTest {
         val moved = restore("").state.pageShown(visible(), false).pageShown(visible(page = 3), true)
         val repaginated = visible(page = 4, pages = 15)
         assertEquals(repaginated, moved.pageShown(repaginated, false).writable)
+    }
+
+    @Test fun visibleSnapshotCarriesBookFractionWithLocator() {
+        assertNull(visible(page = 2, pages = 12).bookFraction)
+        val shown = visible(page = 2, pages = 12, bookFraction = 0.375)
+        val writable = EpubProgressState().pageShown(shown, false).writable!!
+        assertEquals(shown.locator, writable.locator)
+        assertEquals(0.375, writable.bookFraction!!, 0.0)
+    }
+
+    @Test fun rawGuardKeepsDisplayedBookFractionWithItsLocator() {
+        val old = visible(page = 2, pages = 12, bookFraction = 0.25)
+        val state = EpubProgressState.restored("broken", null).pageShown(old, false)
+        assertTrue(state.preserveSavedRaw)
+        assertNull(state.writable)
+        assertEquals(old.locator, state.displayed!!.locator)
+        assertEquals(0.25, state.displayed!!.bookFraction!!, 0.0)
+
+        val next = visible("chapter1.xhtml", page = 0, pages = 1, bookFraction = 0.5)
+        val released = state.pageShown(next, true)
+        assertFalse(released.preserveSavedRaw)
+        assertEquals(next.locator, released.writable!!.locator)
+        assertEquals(0.5, released.writable!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun pendingTargetPageKeepsPreviousBookFractionSnapshot() {
+        val old = visible(page = 2, pages = 12, bookFraction = 0.25)
+        val state = EpubProgressState().pageShown(old, false)
+        val pending = visible("chapter1.xhtml", page = 0, pages = 0, bookFraction = 0.75)
+        assertSame(state, state.pageShown(pending, true))
+        val invalidPage = visible("chapter1.xhtml", page = 12, pages = 12, bookFraction = 0.75)
+        assertSame(state, state.pageShown(invalidPage, true))
+        assertEquals(old.locator, state.displayed!!.locator)
+        assertEquals(0.25, state.displayed!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun savedBookEndKeepsFractionWhileAutomaticReflowMovesPosition() {
+        val opened = EpubProgressState.restored("saved", ReaderLocator.Epub("chapter0.xhtml", 2, 80), 1.0)
+        assertTrue(opened.bookEnded)
+        val repaginated = visible(page = 5, pages = 20, bookFraction = 0.42)
+        val reflowed = opened.pageShown(repaginated, false)
+        assertTrue(reflowed.bookEnded)
+        assertEquals(1.0, reflowed.writable!!.bookFraction!!, 0.0)
+        // 位置必须跟着新布局走，钉住的只有「整本已读完」这件事。
+        assertEquals(repaginated.locator, reflowed.writable!!.locator)
+        assertEquals(5, reflowed.writable!!.page)
+    }
+
+    @Test fun finishingThisSessionSurvivesLaterAutomaticReflow() {
+        val opened = EpubProgressState.restored("saved", ReaderLocator.Epub("chapter0.xhtml", 2, 80), 0.5)
+        assertFalse(opened.bookEnded)
+        val finished = opened.pageShown(visible(page = 11, pages = 12, bookFraction = 1.0), true)
+        assertTrue(finished.bookEnded)
+        assertEquals(1.0, finished.writable!!.bookFraction!!, 0.0)
+        // 当次读完后再改字号：位置跟着重排，比例不能被章内页数算回 0.93。
+        val reflowed = finished.pageShown(visible(page = 14, pages = 19, bookFraction = 0.93), false)
+        assertTrue(reflowed.bookEnded)
+        assertEquals(1.0, reflowed.writable!!.bookFraction!!, 0.0)
+        assertEquals(14, reflowed.writable!!.page)
+    }
+
+    @Test fun userBacktrackReleasesBookEndAndAutomaticReflowDoesNotRestoreIt() {
+        val finished = EpubProgressState(bookEnded = true)
+            .pageShown(visible(page = 10, pages = 12, bookFraction = 1.0), true)
+        assertTrue(finished.bookEnded)
+        val back = finished.pageShown(visible(page = 3, pages = 12, bookFraction = 0.25), true)
+        assertFalse(back.bookEnded)
+        assertEquals(0.25, back.writable!!.bookFraction!!, 0.0)
+        // 回读之后的自动重排不许把端点复活。
+        val reflowed = back.pageShown(visible(page = 4, pages = 14, bookFraction = 0.3), false)
+        assertFalse(reflowed.bookEnded)
+        assertEquals(0.3, reflowed.writable!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun savedPartialProgressIsNotPinned() {
+        val opened = EpubProgressState.restored("saved", ReaderLocator.Epub("chapter0.xhtml", 1, 10), 0.5)
+        assertFalse(opened.bookEnded)
+        val reflowed = opened.pageShown(visible(bookFraction = 0.55), false)
+        assertEquals(0.55, reflowed.writable!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun savedBookEndKeepsBrokenLocatorGuardAndShowsRealPosition() {
+        val opened = EpubProgressState.restored("broken-locator", null, 1.0)
+        assertTrue(opened.bookEnded)
+        assertTrue(opened.preserveSavedRaw)
+        val fallback = opened.pageShown(visible(page = 0, pages = 3, bookFraction = 0.05), false)
+        assertTrue(fallback.preserveSavedRaw)
+        assertNull(fallback.writable)
+        // 兜底位置照实显示，不冒充 100%。
+        assertEquals(0.05, fallback.displayed!!.bookFraction!!, 0.0)
+        // 用户第一次真正移动位置：按当前位置落库，不被已读完的旧端点绑住。
+        val adopted = fallback.pageShown(visible(page = 1, pages = 3, bookFraction = 0.4), true)
+        assertFalse(adopted.preserveSavedRaw)
+        assertFalse(adopted.bookEnded)
+        assertEquals(0.4, adopted.writable!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun explicitJumpAwayFromSavedEndDropsTheEndpoint() {
+        val opened = EpubProgressState.restored("saved", ReaderLocator.Epub("chapter0.xhtml", 2, 80), 1.0)
+        val jumped = opened.pageShown(visible("chapter3.xhtml", page = 0, pages = 4, bookFraction = 0.12), true)
+        assertFalse(jumped.bookEnded)
+        assertEquals(0.12, jumped.writable!!.bookFraction!!, 0.0)
+        val reflowed = jumped.pageShown(visible("chapter3.xhtml", page = 0, pages = 6, bookFraction = 0.1), false)
+        assertFalse(reflowed.bookEnded)
+        assertEquals(0.1, reflowed.writable!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun rereadingToTheEndPinsAgain() {
+        val back = EpubProgressState.restored("saved", ReaderLocator.Epub("chapter0.xhtml", 2, 80), 1.0)
+            .pageShown(visible(page = 0, pages = 12, bookFraction = 0.0), true)
+        assertFalse(back.bookEnded)
+        val finished = back.pageShown(visible(page = 11, pages = 12, bookFraction = 1.0), true)
+        assertTrue(finished.bookEnded)
+        val reflowed = finished.pageShown(visible(page = 8, pages = 16, bookFraction = 0.95), false)
+        assertEquals(1.0, reflowed.writable!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun restoreCarriesSavedBookFractionIntoTheState() {
+        val locator = ReaderLocator.Epub("chapter0.xhtml", 0, 0)
+        val ended = EpubProgressRestore.from(locator.encode(), locator, savedPage = 3, savedBookFraction = 1.0) { 0 }
+        assertTrue(ended.state.bookEnded)
+        val partial = EpubProgressRestore.from(locator.encode(), locator, savedPage = 3, savedBookFraction = 0.6) { 0 }
+        assertFalse(partial.state.bookEnded)
+        val missing = EpubProgressRestore.from(locator.encode(), locator, savedPage = 3) { 0 }
+        assertFalse(missing.state.bookEnded)
+    }
+
+    @Test fun forwardTurnFromPinnedEndKeepsTheEndpoint() {
+        // 读完经自动重排停在非末页：1.0 已落库，当页真实比例只有 0.42。
+        val pinned = EpubProgressState.restored("saved", ReaderLocator.Epub("chapter0.xhtml", 2, 80), 1.0)
+            .pageShown(visible(page = 5, pages = 12, bookFraction = 0.42), false)
+        assertTrue(pinned.bookEnded)
+        assertEquals(1.0, pinned.writable!!.bookFraction!!, 0.0)
+        // 同章向前是继续读，不是回读：端点与 1.0 都必须留住。
+        val forward = pinned.pageShown(visible(page = 6, pages = 12, bookFraction = 0.5), true)
+        assertTrue(forward.bookEnded)
+        assertEquals(6, forward.writable!!.page)
+        assertEquals(1.0, forward.writable!!.bookFraction!!, 0.0)
+        // 再退回才取消。
+        val back = forward.pageShown(visible(page = 4, pages = 12, bookFraction = 0.33), true)
+        assertFalse(back.bookEnded)
+        assertEquals(0.33, back.writable!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun syntheticEmptyChapterPageIsSavableAndEndsTheBook() {
+        // 0 页末章在 UI 合成 1 页：page=0/pages=1 必须能落库，并且算读完。
+        val state = EpubProgressState()
+            .pageShown(visible(page = 0, pages = 1, bookFraction = 1.0), userInitiated = true)
+        assertTrue(state.bookEnded)
+        assertEquals(1, state.writable!!.pages)
+        assertEquals(0, state.writable!!.page)
+        assertEquals(1.0, state.writable!!.bookFraction!!, 0.0)
+    }
+
+    @Test fun openingDirectlyIntoEmptyChapterKeepsSavedRawGuard() {
+        // 直接打开 0 页末章（旧位置落在该章、旧 book_fraction=0.9）：布局里没有任何块，
+        // 恢复无法核验 locator → 既有守卫保留数据库原文，不冒充已保存。
+        // 这就是「重开空末章不会自动保存/不刷新最近阅读」的当前语义，不是本轮缺口。
+        val saved = ReaderLocator.Epub("chapter-last.xhtml", 0, 0)
+        val restored = EpubProgressRestore.from(
+            rawLocator = saved.encode(),
+            savedLocator = saved,
+            savedPage = 0,
+            savedBookFraction = 0.9,
+        ) { 2 }
+        assertFalse(restored.state.preserveSavedRaw) // 第一阶段只要求 href 能解析。
+        val empty = EpubChapterLayout(
+            chapterHref = "chapter-last.xhtml",
+            chapterTitle = null,
+            config = EpubLayoutConfig(320, 640),
+            measuredBlocks = emptyList(),
+            pages = emptyList(),
+        )
+        val state = restored.state.initialLayoutApplied(empty, restored.locator, userInitiated = false)
+        assertTrue(state.preserveSavedRaw)
+        assertNull(state.writable)
+
+        // 位置照实显示：末章 0 页 = 1.0（既不是旧值 0.9，也不是未落库的「阅读中」），但写不出去。
+        val shown = state.pageShown(
+            EpubVisibleProgress(requireNotNull(restored.locator), page = 0, pages = 1, bookFraction = 1.0),
+            userInitiated = false,
+        )
+        assertNull(shown.writable)
+        assertTrue(shown.preserveSavedRaw)
+        assertTrue(shown.bookEnded)
+        assertEquals(1, shown.displayed!!.pages)
+    }
+
+    @Test fun navigatingIntoEmptyLastChapterWritesSyntheticEnd() {
+        // 正文路径：读者停在第二章第一页（0.5），点「下一页」跨进 0 页末章。
+        val reading = EpubProgressState()
+            .pageShown(visible("ch2.xhtml", page = 0, pages = 2, bookFraction = 0.5), userInitiated = true)
+        assertEquals("ch2.xhtml", reading.displayed!!.locator.chapterHref)
+        assertFalse(reading.bookEnded)
+
+        // 排版空末章并交付：userInitiated=true 时 initialLayoutApplied 原样返回，不动守卫。
+        val empty = EpubChapterLayout(
+            chapterHref = "ch3.xhtml",
+            chapterTitle = null,
+            config = EpubLayoutConfig(320, 640),
+            measuredBlocks = emptyList(),
+            pages = emptyList(),
+        )
+        val laidOut = reading.initialLayoutApplied(empty, requestedLocator = null, userInitiated = true)
+        assertSame(reading, laidOut)
+
+        // UI 合成页（page=0/pages=1）配 0 页末章的真实比例 1.0：必须落库，而不是只显示。
+        val written = laidOut.pageShown(
+            EpubVisibleProgress(ReaderLocator.Epub("ch3.xhtml", 0, 0), page = 0, pages = 1, bookFraction = 1.0),
+            userInitiated = true,
+        )
+        assertFalse(written.preserveSavedRaw)
+        assertTrue(written.bookEnded)
+        val writable = requireNotNull(written.writable)
+        assertEquals(1.0, writable.bookFraction!!, 0.0)
+        assertEquals(0, writable.page)
+        assertEquals(1, writable.pages)
+        assertEquals("ch3.xhtml", writable.locator.chapterHref)
+    }
+
+    @Test fun syntheticOnePageSnapshotCountsAsFinishedOnTheShelf() {
+        // 落库形态：page=0 / total=1 / book_fraction=1.0（0 页末章的合成页）。
+        // total<=1 的旧口径只用于 TEXT/PDF；EPUB 必须由 bookFraction 决定完成态。
+        val snapshot = ProgressSnapshot(
+            bookId = 1L,
+            locatorJson = ReaderLocator.Epub("chapter2.xhtml", 0, 0).encode(),
+            page = 0,
+            totalPages = 1,
+            percent = 0.0,
+            bookFraction = 1.0,
+        )
+        assertTrue(snapshot.hasProgress())
+        assertTrue(snapshot.isFinished())
+        assertEquals("已读 100%", snapshot.percentLabel())
+    }
+
+    @Test fun zeroPageProgressIsStillRejected() {
+        // 合成页是 UI 的责任（pages=1）；真拿 0 页进来仍然不能覆盖已有进度。
+        val state = EpubProgressState().pageShown(visible(page = 0, pages = 0, bookFraction = 1.0), true)
+        assertNull(state.displayed)
+        assertFalse(state.bookEnded)
+        assertNull(state.writable)
+    }
+
+    @Test fun samePageTapKeepsTheEndpoint() {
+        val pinned = EpubProgressState.restored("saved", ReaderLocator.Epub("chapter0.xhtml", 2, 80), 1.0)
+            .pageShown(visible(page = 5, pages = 12, bookFraction = 0.42), false)
+        // 正文/底栏的原地点击：页码没变，同样属于继续读。
+        val tapped = pinned.pageShown(visible(page = 5, pages = 12, bookFraction = 0.4), true)
+        assertTrue(tapped.bookEnded)
+        assertEquals(5, tapped.writable!!.page)
+        assertEquals(1.0, tapped.writable!!.bookFraction!!, 0.0)
     }
 }

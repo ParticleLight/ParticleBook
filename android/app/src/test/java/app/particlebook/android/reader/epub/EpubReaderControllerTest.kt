@@ -88,9 +88,10 @@ class EpubReaderControllerTest {
             val lastPage = controller.locatorForPage(2)
             assertEquals(2, controller.pageAt(lastPage))
             assertEquals(2, controller.pageForLocator(lastPage))
-            assertEquals(0f, controller.percentAt(0), 0.0001f)
-            assertEquals(1f / 6f, controller.percentAt(1), 0.0001f)
-            assertEquals(1f / 3f, controller.percentAt(2), 0.0001f)
+            // 页末口径：第 0 章 3 页 -> 1/6、1/3、1/2；第 0 章末页不是全书末页，不能到 1。
+            assertEquals(1f / 6f, controller.percentAt(0), 0.0001f)
+            assertEquals(1f / 3f, controller.percentAt(1), 0.0001f)
+            assertEquals(0.5f, controller.percentAt(2), 0.0001f)
             controller.setPage(2)
             assertEquals(2, controller.currentPageIndex)
 
@@ -99,7 +100,7 @@ class EpubReaderControllerTest {
             assertEquals(0, session.chapterIndex)
             assertEquals(2, session.pageIndex)
             assertEquals(3, session.pageCount)
-            assertEquals(1f / 3f, session.percent, 0.0001f)
+            assertEquals(0.5f, session.percent, 0.0001f)
             assertTrue(session.locator is ReaderLocator.Epub)
         }
     }
@@ -192,8 +193,87 @@ class EpubReaderControllerTest {
             assertNull(controller.pageAt(oldLocator))
             controller.layoutChapter(EpubLayoutConfig(viewportWidthPx = 100, viewportHeightPx = 20))
             assertEquals(1, controller.pageCount)
-            assertEquals(0.5f, controller.percent, 0.0001f)
+            assertEquals(1f, controller.percent, 0.0001f)
             assertEquals("end", controller.pageText(0))
+        }
+    }
+
+    @Test
+    fun bookFractionIsPageEndAndOnlyExactEndpointReachesOne() {
+        EpubReaderController.open(fixture(), FakeMeasurer()).use { controller ->
+            controller.openChapter(0)
+            controller.layoutChapter(EpubLayoutConfig(viewportWidthPx = 100, viewportHeightPx = 20))
+
+            assertEquals(1.0 / 6.0, controller.bookFractionAt(0, 0, 3)!!, 0.0001)
+            assertEquals(1.0 / 3.0, controller.bookFractionAt(0, 1, 3)!!, 0.0001)
+            assertEquals(0.5, controller.bookFractionAt(0, 2, 3)!!, 0.0001)
+            assertTrue(controller.bookFractionAt(0, 2, 3)!! < 1.0)
+
+            controller.openChapter(1)
+            controller.layoutChapter(EpubLayoutConfig(viewportWidthPx = 100, viewportHeightPx = 20))
+            assertEquals(1.0, controller.bookFractionAt(1, 0, 1)!!, 0.0001)
+
+            assertNull(controller.bookFractionAt(-1, 0, 1))
+            assertNull(controller.bookFractionAt(2, 0, 1))
+            assertNull(controller.bookFractionAt(0, 3, 3))
+            assertNull(controller.bookFractionAt(0, 0, -1))
+        }
+    }
+
+    @Test
+    fun emptyChapterIsChapterStartAndOnlyTheLastEmptyChapterFinishesBook() {
+        EpubReaderController.open(fixture(includeThird = true), FakeMeasurer()).use { controller ->
+            // 0 页章没有页号：非末章取该章起点，末章才是 1.0。
+            assertEquals(0.0, controller.bookFractionAt(0, 0, 0)!!, 0.0001)
+            assertEquals(1.0 / 3.0, controller.bookFractionAt(1, 0, 0)!!, 0.0001)
+            assertTrue(controller.bookFractionAt(1, 0, 0)!! < 1.0)
+            assertEquals(1.0, controller.bookFractionAt(2, 0, 0)!!, 0.0001)
+            // 空章忽略页号：带着旧页号进来也不会被判成越界/未知。
+            assertEquals(1.0, controller.bookFractionAt(2, 5, 0)!!, 0.0001)
+        }
+
+        EpubReaderController.open(
+            fixture(ch2Linear = false, includeThird = true),
+            FakeMeasurer(),
+        ).use { controller ->
+            // 非主线空章沿用「之前主线章数」的既有口径，0 页不改变边界语义。
+            assertEquals(0.5, controller.bookFractionAt(1, 0, 0)!!, 0.0001)
+            assertEquals(1.0, controller.bookFractionAt(2, 0, 0)!!, 0.0001)
+        }
+    }
+
+    @Test
+    fun nonLinearChaptersUsePrecedingMainlineCount() {
+        EpubReaderController.open(
+            fixture(ch2Linear = false, includeThird = true),
+            FakeMeasurer(),
+        ).use { controller ->
+            // 主线 = ch1, ch3；ch2 是中间的非线性章，取 1/2。
+            assertEquals(0.5, controller.bookFractionAt(0, 2, 3)!!, 0.0001)
+            assertEquals(0.5, controller.bookFractionAt(1, 0, 1)!!, 0.0001)
+            assertEquals(1.0, controller.bookFractionAt(2, 0, 1)!!, 0.0001)
+        }
+
+        EpubReaderController.open(fixture(ch1Linear = false), FakeMeasurer()).use { controller ->
+            // 封面前：0；唯一主线章（ch2）的页末为 1。
+            assertEquals(0.0, controller.bookFractionAt(0, 2, 3)!!, 0.0001)
+            assertEquals(1.0, controller.bookFractionAt(1, 0, 1)!!, 0.0001)
+        }
+
+        EpubReaderController.open(fixture(includeThird = true, ch3Linear = false), FakeMeasurer()).use { controller ->
+            // 末尾附录：之前的两章主线都已越过，取 2/2。
+            assertEquals(1.0, controller.bookFractionAt(2, 0, 1)!!, 0.0001)
+        }
+    }
+
+    @Test
+    fun allNonLinearSpineFallsBackToWholeSpine() {
+        EpubReaderController.open(
+            fixture(ch1Linear = false, ch2Linear = false, includeThird = true, ch3Linear = false),
+            FakeMeasurer(),
+        ).use { controller ->
+            assertEquals(1.0 / 3.0, controller.bookFractionAt(0, 2, 3)!!, 0.0001)
+            assertEquals(1.0, controller.bookFractionAt(2, 0, 1)!!, 0.0001)
         }
     }
 
@@ -499,7 +579,16 @@ class EpubReaderControllerTest {
         }
     }
 
-    private fun fixture(): File {
+    private fun fixture(
+        ch1Linear: Boolean = true,
+        ch2Linear: Boolean = true,
+        includeThird: Boolean = false,
+        ch3Linear: Boolean = true,
+    ): File {
+        val ch1Attr = if (ch1Linear) "" else " linear=\"no\""
+        val ch2Attr = if (ch2Linear) "" else " linear=\"no\""
+        val ch3Attr = if (ch3Linear) "" else " linear=\"no\""
+        val thirdItemref = if (includeThird) "<itemref idref=\"ch3\"$ch3Attr/>" else ""
         val opf = """
             <?xml version="1.0" encoding="UTF-8"?>
             <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
@@ -513,10 +602,12 @@ class EpubReaderControllerTest {
                 <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
                 <item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>
                 <item id="ch2" href="Text/ch2.xhtml" media-type="application/xhtml+xml"/>
+                <item id="ch3" href="Text/ch3.xhtml" media-type="application/xhtml+xml"/>
               </manifest>
               <spine>
-                <itemref idref="ch1"/>
-                <itemref idref="ch2"/>
+                <itemref idref="ch1"$ch1Attr/>
+                <itemref idref="ch2"$ch2Attr/>
+                $thirdItemref
               </spine>
             </package>
         """.trimIndent()
@@ -542,6 +633,11 @@ class EpubReaderControllerTest {
             <html xmlns="http://www.w3.org/1999/xhtml"><head><title>第二章</title></head>
             <body><p>end</p></body></html>
         """.trimIndent()
+        val ch3 = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <html xmlns="http://www.w3.org/1999/xhtml"><head><title>附录</title></head>
+            <body><p>tail</p></body></html>
+        """.trimIndent()
         return zip(
             "mimetype" to "application/epub+zip".toByteArray(),
             "META-INF/container.xml" to container().toByteArray(),
@@ -549,6 +645,7 @@ class EpubReaderControllerTest {
             "OEBPS/nav.xhtml" to nav.toByteArray(),
             "OEBPS/Text/ch1.xhtml" to ch1.toByteArray(),
             "OEBPS/Text/ch2.xhtml" to ch2.toByteArray(),
+            "OEBPS/Text/ch3.xhtml" to ch3.toByteArray(),
         )
     }
 

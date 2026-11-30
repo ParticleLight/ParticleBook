@@ -1,5 +1,6 @@
 package app.particlebook.android.ui
 
+import android.content.Context
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.background
@@ -30,6 +31,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -48,14 +50,20 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.particlebook.android.data.GoalProgress
 import app.particlebook.android.data.ReadingBookStat
 import app.particlebook.android.data.ReadingDay
+import app.particlebook.android.data.ReadingGoalProgress
+import app.particlebook.android.data.ReadingGoals
 import app.particlebook.android.data.ReadingStats
+import app.particlebook.android.settings.SettingsSchema
+import app.particlebook.android.settings.SettingsStore
+import app.particlebook.android.settings.SharedPreferencesSettingsStorage
 import java.time.LocalDate
 import kotlin.math.roundToInt
 
 /**
- * 阅读统计页（无悬浮胶囊的二级页）：顶栏返回 + hero 卡 + 最近 7 天柱状图 + 三宫格汇总 + 常读的书。
+ * 阅读统计页（无悬浮胶囊的二级页）：顶栏返回 + hero 卡 + 目标卡 + 最近 7 天柱状图 + 三宫格汇总 + 常读的书。
  *
  * ## 版式（M3 2026-11，密度低的「数据页」档）
  * - 表达强度：hero 一处强（primaryContainer 大卡 + 36sp 衬线数字），其余静。
@@ -90,6 +98,8 @@ import kotlin.math.roundToInt
  * @param onBack 顶栏返回。
  * @param onRetry 失败态的重试入口；默认空实现，接线时传 `viewModel::refresh`。
  *   放在 modifier 之后是为了保住「状态 + 返回」的调用形状，接线方按命名参数传即可。
+ * @param goals 可选的显式目标值（预览/测试注入）；null 时从 SettingsStore 读两个 schema 键。
+ *   生产路径不传，AppRoot 因此不用改：覆盖层每次打开都会重新组合并读取最新设置。
  */
 @Composable
 fun StatsScreen(
@@ -97,7 +107,13 @@ fun StatsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onRetry: () -> Unit = {},
+    goals: ReadingGoals? = null,
 ) {
+    val context = LocalContext.current
+    // 只有一个 remember：goals 显式传入时不再碰 SharedPreferences；生产传 null，进页读一次。
+    val resolvedGoals = remember(context, goals) {
+        goals ?: readReadingGoals(context)
+    }
     Surface(
         modifier = modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background,
@@ -115,7 +131,16 @@ fun StatsScreen(
             StatsTopBar(onBack = onBack)
             when (state) {
                 StatsUiState.Loading -> StatsLoading(Modifier.fillMaxWidth().weight(1f))
-                StatsUiState.Empty -> StatsEmpty(Modifier.fillMaxWidth().weight(1f))
+                StatsUiState.Empty -> Column(Modifier.fillMaxWidth().weight(1f)) {
+                    val emptyProgress = remember(resolvedGoals) {
+                        emptyGoalProgress(resolvedGoals)
+                    }
+                    if (emptyProgress.visible) {
+                        Spacer(Modifier.height(Spacing.md))
+                        ReadingGoalCard(emptyProgress)
+                    }
+                    StatsEmpty(Modifier.fillMaxWidth().weight(1f))
+                }
                 is StatsUiState.Failed -> StatsFailed(
                     message = state.message,
                     onRetry = onRetry,
@@ -124,6 +149,7 @@ fun StatsScreen(
 
                 is StatsUiState.Ready -> StatsContent(
                     stats = state.stats,
+                    goals = resolvedGoals,
                     modifier = Modifier.fillMaxWidth().weight(1f),
                 )
             }
@@ -248,14 +274,23 @@ private fun CenteredState(modifier: Modifier = Modifier, content: @Composable Co
 }
 
 // ---------------------------------------------------------------------------
-// Ready：hero + 图表 + 汇总 + 常读的书
+// Ready：hero + 目标 + 图表 + 汇总 + 常读的书
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun StatsContent(stats: ReadingStats, modifier: Modifier = Modifier) {
+private fun StatsContent(
+    stats: ReadingStats,
+    goals: ReadingGoals,
+    modifier: Modifier = Modifier,
+) {
+    val goalProgress = remember(stats, goals) { ReadingGoalProgress.from(stats, goals) }
     Column(modifier = modifier.verticalScroll(rememberScrollState())) {
         Spacer(Modifier.height(Spacing.md))
         StatsHeroCard(stats)
+        if (goalProgress.visible) {
+            Spacer(Modifier.height(Spacing.md))
+            ReadingGoalCard(goalProgress)
+        }
         StatsSectionHeader(title = "最近 7 天", trailing = "单位：分钟")
         WeekBarChart(days = stats.days)
         StatsSectionHeader(title = "累计")
@@ -310,6 +345,107 @@ private fun StatsHeroCard(stats: ReadingStats, modifier: Modifier = Modifier) {
             Text(
                 text = "今天 " + formatDurationOrZero(stats.todayMillis) + " · 连续 " + stats.streakDays + " 天",
                 style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+    }
+}
+
+/**
+ * 空统计状态下的目标卡数据：今天明确是 0 分钟，周窗口没有数据。
+ *
+ * 不能直接造一个「全 0 的 [ReadingStats]」再复用 [ReadingGoalProgress.from]：那样周窗口会被
+ * 当成「有 7 天且每天 0 分钟」，文案就会把「没有数据」写成 0 分钟。这里显式给周目标空列表，
+ * [GoalProgress.forDays] 因而返回 [GoalProgressState.Unavailable]。
+ */
+internal fun emptyGoalProgress(goals: ReadingGoals): ReadingGoalProgress =
+    ReadingGoalProgress(
+        today = GoalProgress.forMillis(goals.dailyGoalMinutes, 0L),
+        week = GoalProgress.forDays(goals.weeklyGoalMinutes, emptyList()),
+    )
+
+/**
+ * 阅读目标卡：今日 + 最近 7 天两行。
+ *
+ * 位置在 hero 之后、7 天图之前：先回答「今天/这周有没有达标」，再看每天的分布。
+ * 0 的目标由 [ReadingGoalProgress.visible] 在调用处挡掉；单个目标为 0 时只隐藏那一行。
+ * 卡片不设固定高度，行内正文也不设 maxLines——200% 字号时允许换行长高，不 ellipsis。
+ */
+@Composable
+private fun ReadingGoalCard(progress: ReadingGoalProgress, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.padding(Spacing.lg)) {
+            Text(
+                text = "阅读目标",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (progress.today.enabled) {
+                Spacer(Modifier.height(Spacing.sm))
+                GoalProgressRow(label = "今日", progress = progress.today)
+            }
+            if (progress.week.enabled) {
+                Spacer(Modifier.height(Spacing.md))
+                GoalProgressRow(label = "最近 7 天", progress = progress.week)
+            }
+        }
+    }
+}
+
+/** 目标行文案：有窗口时显示实际分子；窗口缺失时只写「暂无数据」，不写成 0 分钟。 */
+internal fun goalProgressText(label: String, progress: GoalProgress): String =
+    if (progress.available) {
+        label + " " + progress.readMinutes + "/" + progress.goalMinutes + " 分钟"
+    } else {
+        label + " 暂无数据"
+    }
+
+/**
+ * 一行目标：左边「今日 12/30 分钟」，右边百分比，下面进度条。
+ *
+ * 文案和百分比分成两个 Text，正文用 weight 吃掉剩余宽度；大字号下正文换行，百分比仍贴右，
+ * 因此 200% 不会出现「今日 12/30 分…」这种截断。进度条只承载比例，超额时 fraction 已封顶，
+ * 但正文的分子仍是实际分钟数。
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun GoalProgressRow(
+    label: String,
+    progress: GoalProgress,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            Text(
+                text = goalProgressText(label, progress),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(Spacing.sm))
+            Text(
+                text = if (progress.available) progress.percent.toString() + "%" else "—",
+                style = AppType.inlineNumber,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (progress.available) {
+            Spacer(Modifier.height(Spacing.xs))
+            LinearWavyProgressIndicator(
+                progress = { progress.fraction },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(GoalBarHeight)
+                    // 进度语义保留 M3 默认的 ProgressBarRangeInfo；补一个名称，读屏不会只念「进度条」。
+                    .semantics { contentDescription = label + "进度" },
+                color = MaterialTheme.colorScheme.primary,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
             )
         }
     }
@@ -696,6 +832,23 @@ internal fun sharePercentLabel(share: Double): String {
  */
 internal fun bookStatDescription(stat: ReadingBookStat): String =
     stat.title + "，" + formatDurationOrZero(stat.millis) + "，" + stat.pages + " 页，" + sharePercentLabel(stat.share)
+
+/**
+ * 读两个目标键。
+ *
+ * 只读 SharedPreferences 里的两个 int，且 SettingsStore 会把缺失键补成 schema 默认值；
+ * 读取失败时回 [ReadingGoals] 默认值，而不是让统计页 Failed——目标卡是附加信息，
+ * 不能因为它读不到就把整页统计打掉。调用点在 [StatsScreen] 的 remember 里，覆盖层每次
+ * 打开重新组合时读一次；设置页在同一覆盖层关闭时修改，回到统计页即可见。
+ */
+private fun readReadingGoals(context: Context): ReadingGoals = runCatching {
+    val store = SettingsStore(SharedPreferencesSettingsStorage.from(context.applicationContext))
+    ReadingGoals.fromStored(
+        dailyGoalMinutes = store.getInt(SettingsSchema.READING_DAILY_GOAL_KEY),
+        weeklyGoalMinutes = store.getInt(SettingsSchema.READING_WEEKLY_GOAL_KEY),
+    )
+}.getOrDefault(ReadingGoals())
+
 private const val MINUTE_MILLIS: Long = 60_000L
 private const val HOUR_MINUTES: Long = 60L
 private const val DAY_MINUTES: Long = 24L * 60L
@@ -705,5 +858,8 @@ private const val LARGE_FONT_SCALE = 1.3f
 
 /** 柱宽占列宽的比例：留出列间空气，7 根柱在同一行里仍然分得清。 */
 private const val BAR_WIDTH_FRACTION = 0.62f
+
+/** 目标进度条高度：8dp，与图表柱脚/汇总卡的视觉重量区分开，但不抢 hero。 */
+private val GoalBarHeight = 8.dp
 
 private val WEEKDAY_LABELS = arrayOf("一", "二", "三", "四", "五", "六", "日")

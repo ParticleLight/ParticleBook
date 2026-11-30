@@ -1,6 +1,7 @@
 package app.particlebook.android.reader.epub.render
 
 import app.particlebook.android.reader.ReaderLocator
+import app.particlebook.android.reader.epub.EpubBookProgress
 import app.particlebook.android.reader.epub.EpubCharLineMetrics
 import app.particlebook.android.reader.epub.layout.EpubChapterLayout
 
@@ -54,7 +55,7 @@ object EpubPageIndex {
         )
     }
 
-    /** 跨章进度；chapterCount 为 spine 数。第一页为章起点，与控制器 percent 口径一致。 */
+    /** 块内行定位；与控制器 pageAt 保持一致。 */
     private fun lineForOffset(
         layout: EpubChapterLayout,
         blockIndex: Int,
@@ -73,16 +74,20 @@ object EpubPageIndex {
         return result
     }
 
+    /**
+     * 全书页末进度（Float 旧外观）；委托 [EpubBookProgress.readFraction]，非法/未知返回 0。
+     * 新 UI 应直接使用 Double 的进度对象，避免 Float 把非末页舍入成 100%。
+     */
     fun percent(
         chapterIndex: Int,
         chapterCount: Int,
         pageIndex: Int,
         pageCount: Int,
     ): Float {
-        if (chapterCount <= 0) return 0f
-        val pages = pageCount.coerceAtLeast(0)
-        val fraction = if (pages <= 0) 0f
-        else clampPage(pageIndex, pages).toFloat() / pages.toFloat()
-        return ((chapterIndex.coerceAtLeast(0) + fraction) / chapterCount).coerceIn(0f, 1f)
+        if (chapterCount <= 0 || pageCount <= 0) return 0f
+        val safePage = clampPage(pageIndex, pageCount)
+        return EpubBookProgress.legacyPercent(
+            EpubBookProgress.readFraction(chapterIndex, chapterCount, safePage, pageCount),
+        )
     }
 }

@@ -10,11 +10,21 @@ internal data class EpubVisibleProgress(
     val locator: ReaderLocator.Epub,
     val page: Int,
     val pages: Int,
+    /** 全书页末估算；null 表示旧数据/未知，绝不按章内 page/total 猜测。 */
+    val bookFraction: Double? = null,
 )
 
-/** 恢复失败时保留数据库原文；仅实际用户位置变化才允许新位置替换它。 */
+/**
+ * 恢复失败时保留数据库原文；仅实际用户位置变化才允许新位置替换它。
+ *
+ * [bookEnded] 是「整本已到末页」的端点标记：自动重排（字号、旋转、分屏）只搬位置，
+ * 不能把已经落库的 1.0 降成章内比例。只有「主动回读」才取消它：同章后退、换到别处
+ * （href 变化）、恢复本就不可信（[preserveSavedRaw]）后的第一次真实移动，或没有上一页可比；
+ * 同章向前翻页与原地点击都属于继续读，保持 1.0。
+ */
 internal data class EpubProgressState(
     val preserveSavedRaw: Boolean = false,
+    val bookEnded: Boolean = false,
     val displayed: EpubVisibleProgress? = null,
 ) {
     val writable: EpubVisibleProgress?
@@ -43,18 +53,41 @@ internal data class EpubProgressState(
 
     fun pageShown(progress: EpubVisibleProgress, userInitiated: Boolean): EpubProgressState {
         if (progress.pages <= 0 || progress.page !in 0 until progress.pages) return this
-        val changed = displayed?.let { previous ->
-            previous.locator.chapterHref != progress.locator.chapterHref || previous.page != progress.page
+        val previous = displayed
+        val changed = previous?.let {
+            it.locator.chapterHref != progress.locator.chapterHref || it.page != progress.page
         } ?: true
+        val guard = preserveSavedRaw && !(userInitiated && changed)
+        val backward = previous != null &&
+            previous.locator.chapterHref == progress.locator.chapterHref &&
+            progress.page < previous.page
+        val elsewhere = previous != null && previous.locator.chapterHref != progress.locator.chapterHref
+        // 读完是端点：写进库的 1.0 只能被「主动回读」取消——同章后退、换到别处、恢复本就不可信
+        // 后的第一次真实移动，或没有上一页可比。同章向前翻页 / 原地点击都是继续读，不取消。
+        val release = userInitiated && (previous == null || preserveSavedRaw || backward || elsewhere)
+        val ended = progress.bookFraction == 1.0 || (bookEnded && !release)
+        val keepEnd = bookEnded && !guard && !release
         return copy(
-            preserveSavedRaw = preserveSavedRaw && !(userInitiated && changed),
-            displayed = progress,
+            preserveSavedRaw = guard,
+            bookEnded = ended,
+            displayed = if (keepEnd) {
+                // 重排与继续向前只搬位置，比例钉在 1.0；保留原文期间根本不写库，就不跟着冒充 100%。
+                progress.copy(bookFraction = 1.0)
+            } else {
+                progress
+            },
         )
     }
 
     companion object {
-        fun restored(rawLocator: String?, restoredLocator: ReaderLocator.Epub?): EpubProgressState =
-            EpubProgressState(preserveSavedRaw = rawLocator != null && restoredLocator == null)
+        fun restored(
+            rawLocator: String?,
+            restoredLocator: ReaderLocator.Epub?,
+            savedBookFraction: Double? = null,
+        ): EpubProgressState = EpubProgressState(
+            preserveSavedRaw = rawLocator != null && restoredLocator == null,
+            bookEnded = savedBookFraction == 1.0,
+        )
     }
 }
 
@@ -70,6 +103,7 @@ internal data class EpubProgressRestore(
             rawLocator: String?,
             savedLocator: ReaderLocator?,
             savedPage: Int?,
+            savedBookFraction: Double? = null,
             chapterIndexForHref: (String) -> Int?,
         ): EpubProgressRestore {
             val epub = savedLocator as? ReaderLocator.Epub
@@ -79,7 +113,7 @@ internal data class EpubProgressRestore(
                 chapterIndex = chapter ?: 0,
                 locator = restored,
                 page = savedPage,
-                state = EpubProgressState.restored(rawLocator, restored),
+                state = EpubProgressState.restored(rawLocator, restored, savedBookFraction),
             )
         }
     }

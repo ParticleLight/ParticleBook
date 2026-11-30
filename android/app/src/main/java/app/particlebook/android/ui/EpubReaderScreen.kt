@@ -25,7 +25,11 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.List
 import androidx.compose.material.icons.outlined.FormatSize
 import androidx.compose.material.icons.filled.BookmarkBorder
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
@@ -56,10 +60,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -68,6 +74,7 @@ import app.particlebook.android.reader.ReaderAnnotation
 import app.particlebook.android.reader.adapter.EpubReaderAdapter
 import app.particlebook.android.reader.ReaderAnnotationType
 import app.particlebook.android.reader.ReaderLocator
+import app.particlebook.android.reader.epub.EpubBookProgress
 import app.particlebook.android.reader.epub.EpubReaderController
 import app.particlebook.android.reader.epub.EpubSelection
 import app.particlebook.android.reader.epub.EpubTocTarget
@@ -207,6 +214,7 @@ fun EpubReaderScreen(
     var pageIndex by remember(book.filePath) { mutableIntStateOf(0) }
     var tocOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
+    var topBarMenuOpen by remember { mutableStateOf(false) }
     var selectedRange by remember { mutableStateOf<EpubSelectionRange?>(null) }
     var chapterRequest by remember(book.filePath) { mutableStateOf<ChapterRequest?>(null) }
     // 搜索命中跳转只属于当前这本书的这次打开：换书重新 remember，消费后置空。
@@ -326,6 +334,8 @@ fun EpubReaderScreen(
                     rawLocator = savedSnapshot?.locatorJson,
                     savedLocator = savedSnapshot?.locator(),
                     savedPage = savedSnapshot?.savedPage(),
+                    // 已读完的书重开时也带着端点，自动重排才不会把 1.0 退回章内比例。
+                    savedBookFraction = savedSnapshot?.bookFraction,
                     chapterIndexForHref = openedController::chapterIndexForHref,
                 )
                 OpenedEpub(
@@ -387,10 +397,25 @@ fun EpubReaderScreen(
     }
     val showProgressPage: (EpubChapterLayout, Int, Boolean) -> Unit = { layout, page, userInitiated ->
         val active = controller
-        if (active != null && active.currentLayoutOrNull === layout &&
-            active.currentChapterIndex == chapterIndex && page in 0 until layout.pageCount
+        // 章号取 controller 自己的 currentChapterIndex，不再用 href 反查：chapterIndexForHref 用
+        // indexOfFirst，spine 里同一 href 出现两次时只会命中第一条，第二条会被误判成「别的章」。
+        // 有效页数把 0 页章算成 1 页：空章也要有可显示、可保存的「第 1 页」。
+        val pages = progressPageCount(layout.pageCount)
+        if (active != null &&
+            acceptLayoutChapter(
+                controllerChapter = active.currentChapterIndex,
+                chapterIndex = chapterIndex,
+                layoutIsCurrent = active.currentLayoutOrNull === layout,
+            ) &&
+            page in 0 until pages
         ) {
-            val visible = EpubVisibleProgress(active.locatorForPage(page), page, layout.pageCount)
+            val visible = EpubVisibleProgress(
+                locator = active.locatorForPage(page),
+                page = page,
+                pages = pages,
+                // 全书比例仍按真实页数算：0 页的末章在 readFraction 里就是 1.0。
+                bookFraction = active.bookFractionAt(active.currentChapterIndex, page, layout.pageCount),
+            )
             progressState = progressState.pageShown(visible, userInitiated)
         }
     }
@@ -402,7 +427,14 @@ fun EpubReaderScreen(
     val saveDisplayedProgress: () -> Unit = {
         progressState.writable?.let { visible ->
             // 同步更新缓存并入进程级 IO 队列；父级 Back / Activity ON_STOP 随后才能完整 flush。
-            ReadingProgress.saveEpubProgress(context, book.id, visible.locator, visible.page, visible.pages)
+            ReadingProgress.saveEpubProgress(
+                context = context,
+                bookId = book.id,
+                locator = visible.locator,
+                page = visible.page,
+                pages = visible.pages,
+                bookFraction = visible.bookFraction,
+            )
         }
     }
     LaunchedEffect(book.id, progressState) { saveDisplayedProgress() }
@@ -710,6 +742,7 @@ fun EpubReaderScreen(
             }
         }
     }
+    val compactTopBar = readerTopBarCompact(LocalDensity.current.fontScale)
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -726,11 +759,50 @@ fun EpubReaderScreen(
                     IconButton(onClick = { settingsOpen = true }) {
                         Icon(Icons.Outlined.FormatSize, contentDescription = "阅读设置")
                     }
-                    TextButton(onClick = startTts) { Text("朗读") }
-                    IconButton(onClick = addBookmark) {
-                        Icon(Icons.Filled.BookmarkBorder, contentDescription = "添加书签")
+                    if (compactTopBar) {
+                        // 大字号下把低频动作收进溢出菜单：文字按钮会随 fontScale 变宽，
+                        // 2.0 时两个两字按钮已让单行书名只剩一个字母，按钮字形本身也被 88dp
+                        // 顶栏裁断。阅读设置仍留在栏上，这是大字号用户最常调的动作。
+                        IconButton(onClick = startTts) {
+                            Icon(
+                                Icons.Filled.PlayArrow,
+                                contentDescription = "朗读",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Box {
+                            IconButton(onClick = { topBarMenuOpen = true }) {
+                                Icon(Icons.Outlined.MoreVert, contentDescription = "更多操作")
+                            }
+                            DropdownMenu(
+                                expanded = topBarMenuOpen,
+                                onDismissRequest = { topBarMenuOpen = false },
+                                // 显式 focusable：菜单展开时按返回只关菜单，不触发外层的 leaveReader。
+                                properties = PopupProperties(focusable = true),
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("添加书签") },
+                                    onClick = {
+                                        topBarMenuOpen = false
+                                        addBookmark()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("标注") },
+                                    onClick = {
+                                        topBarMenuOpen = false
+                                        openAnnotationList()
+                                    },
+                                )
+                            }
+                        }
+                    } else {
+                        TextButton(onClick = startTts) { Text("朗读") }
+                        IconButton(onClick = addBookmark) {
+                            Icon(Icons.Filled.BookmarkBorder, contentDescription = "添加书签")
+                        }
+                        TextButton(onClick = openAnnotationList) { Text("标注") }
                     }
-                    TextButton(onClick = openAnnotationList) { Text("标注") }
                 },
             )
         },
@@ -743,16 +815,27 @@ fun EpubReaderScreen(
                     .fillMaxWidth()
                     .height(64.dp + Spacing.md),
             ) {
-                val count = chapterLayout?.pageCount ?: 0
-                if (count > 0) {
-                    ReaderBottomBar(
+                val displayed = progressState.displayed
+                val layout = chapterLayout
+                val count = displayed?.pages ?: 0
+                if (displayed != null && layout != null && count > 0 &&
+                    displayed.locator.chapterHref == layout.chapterHref &&
+                    bottomBarPageMatches(
+                        displayedPages = displayed.pages,
+                        displayedPage = displayed.page,
+                        layoutPageCount = layout.pageCount,
                         pageIndex = pageIndex,
-                        pageCount = count,
-                        overallPercent = controller?.percentAt(pageIndex) ?: 0f,
+                    )
+                ) {
+                    ReaderBottomBar(
+                        pageIndex = displayed.page,
+                        pageCount = displayed.pages,
+                        bookFraction = displayed.bookFraction,
                         selectionLength = selectedRange?.length ?: 0,
                         previousEnabled = pageIndex > 0 || chapterIndex > 0,
                         nextEnabled = pageIndex < count - 1 || chapterIndex < chapterCount - 1,
                         onCopySelection = copySelection,
+                        selectionText = { captureSelection()?.text },
                         onHighlight = highlightSelection,
                         onOpenAnnotations = openAnnotationList,
                         onNote = openNoteForSelection,
@@ -812,13 +895,22 @@ fun EpubReaderScreen(
                             selectedRange = selectedRange,
                             highlights = displayedHighlights,
                             onLayout = { layout, page, request ->
-                                progressState = progressState.initialLayoutApplied(
-                                    layout, request?.locator, request?.userInitiated == true,
-                                )
-                                chapterLayout = layout
-                                pageIndex = page
-                                selectedRange = null
-                                showProgressPage(layout, page, request?.userInitiated == true)
+                                // 陈旧交付（换章前那次排版的结果）整次丢弃：既不能覆盖 chapterLayout /
+                                // pageIndex，也不能让底栏拿到与当前章不符的页数与页码。
+                                if (acceptLayoutChapter(
+                                        controllerChapter = c.currentChapterIndex,
+                                        chapterIndex = chapterIndex,
+                                        layoutIsCurrent = c.currentLayoutOrNull === layout,
+                                    )
+                                ) {
+                                    progressState = progressState.initialLayoutApplied(
+                                        layout, request?.locator, request?.userInitiated == true,
+                                    )
+                                    chapterLayout = layout
+                                    pageIndex = page
+                                    selectedRange = null
+                                    showProgressPage(layout, page, request?.userInitiated == true)
+                                }
                             },
                             onPageChanged = changeDisplayedPage,
                             onRequestApplied = { applied ->
@@ -1038,7 +1130,7 @@ private fun EpubContent(
         LaunchedEffect(config) { onLayoutConfig(config) }
         var retryTick by remember { mutableIntStateOf(0) }
         var layoutLoading by remember { mutableStateOf(true) }
-        // 上一轮真正排过版的配置：只用来判断「这次 config 变化是不是字号/行高」。
+        // 上一轮真正排过版的配置：判断这次 config 变化要不要按 locator 重新找位置。
         var lastAppliedConfig by remember { mutableStateOf<EpubLayoutConfig?>(null) }
         var layoutError by remember { mutableStateOf<String?>(null) }
         LaunchedEffect(controller, config, chapterIndex, requestVersion, retryTick) {
@@ -1047,15 +1139,10 @@ private fun EpubContent(
             layoutError = null
             try {
                 val request = chapterRequest?.takeIf { it.chapterIndex == chapterIndex }
-                // 字号/行高变了：先把「当前页」按旧布局换算成 locator，重排后再用 locator 找回位置。
-                // 不这么做，重排会把读者扔回本章第一页——页号只在旧布局里有意义。
-                val previous = lastAppliedConfig
-                val typographyChanged = previous != null &&
-                    (
-                        previous.baseTextSizeSp != config.baseTextSizeSp ||
-                            previous.lineHeightMultiplier != config.lineHeightMultiplier
-                        )
-                val typographyAnchor = if (typographyChanged) {
+                // 字号/行高/视口尺寸（旋转、分屏、折叠屏）任一变化都会重新分页：旧页号只在旧布局里
+                // 有意义，所以先把「当前页」按旧布局换算成 locator，重排后再用它找回位置。
+                // 不这么做，重排会把读者扔回本章第一页，旋转还会按页号串到别的段落。
+                val anchor = if (needsLocatorAnchor(lastAppliedConfig, config)) {
                     // 必须在 openChapter 之前取：openChapter 会把 currentPageIndex 重置为 0。
                     // 纯内存计算，不需要切线程。
                     runCatching { controller.locatorForPage(controller.currentPageIndex) }.getOrNull()
@@ -1076,21 +1163,22 @@ private fun EpubContent(
                 // 表现为「改了字号没反应，再改一次才生效」（P2-1）。
                 // pageAt / locatorForPage / setPage 都是纯内存计算，放 Dispatchers.IO 既不省主线程
                 // 又平白多出可被取消的挂起点，所以就地同步调用。
-                // 字号/行高重排：locator 优先于「还停在第几页」，也优先于章节请求（请求是换章用的）。
-                val typographyPage = typographyAnchor?.let { anchor ->
-                    runCatching { controller.pageAt(anchor) }.getOrNull()
-                }
-                val restoredPage = typographyPage ?: request?.locator?.let { locator ->
-                    controller.pageAt(locator)
-                        ?: initialPageFor(locator, layout, request.page ?: 0)
-                }
-                val targetPage = when {
-                    restoredPage != null -> restoredPage
-                    request == null -> controller.currentPageIndex
-                    request.page == null -> (layout.pageCount - 1).coerceAtLeast(0)
-                    else -> request.page
-                }
-                val page = controller.setPage(targetPage)
+                // 重排：locator 优先于「还停在第几页」，也优先于章节请求（请求是换章用的）。
+                val page = controller.setPage(
+                    reflowTargetPage(
+                        anchorPage = anchor?.let { locator ->
+                            runCatching { controller.pageAt(locator) }.getOrNull()
+                        },
+                        requestLocatorPage = request?.locator?.let { locator ->
+                            controller.pageAt(locator)
+                                ?: initialPageFor(locator, layout, request.page ?: 0)
+                        },
+                        requestPresent = request != null,
+                        requestPage = request?.page,
+                        currentPageIndex = controller.currentPageIndex,
+                        pageCount = layout.pageCount,
+                    ),
+                )
                 lastAppliedConfig = config
                 onLayout(layout, page, request)
                 if (request != null) onRequestApplied(request)
@@ -1104,7 +1192,7 @@ private fun EpubContent(
         }
 
         val layout = chapterLayout
-        if (layout != null) {
+        if (layout != null && layout.pageCount > 0) {
             AndroidView(
                 factory = { ctx -> EpubPageView(ctx) },
                 modifier = Modifier.fillMaxSize(),
@@ -1138,6 +1226,10 @@ private fun EpubContent(
                     view.onSelectionChanged = onSelectionChanged
                 },
             )
+        } else if (layout != null) {
+            // 0 页章：标题/分隔符之外没有可见正文。这里必须给出明确空状态——把 0 页交给
+            // EpubPageView 只会白屏（它按页号画，没有页可画），用户也看不出是排版失败还是真没内容。
+            CenterMessage("本章没有正文")
         } else if (layoutLoading) {
             CenterMessage("正在排版本章…", showProgress = true)
         } else if (layoutError != null) {
@@ -1160,11 +1252,14 @@ private fun EpubContent(
 private fun ReaderBottomBar(
     pageIndex: Int,
     pageCount: Int,
-    overallPercent: Float,
+    bookFraction: Double?,
     selectionLength: Int,
     previousEnabled: Boolean,
     nextEnabled: Boolean,
     onCopySelection: () -> Unit,
+    // 只读选中文本：翻译入口点击时才取一次快照。刻意不复用 onCopySelection（它会写剪贴板、清选区），
+    // 也不复用 selectionLength（只有计数没有正文）。返回 null 表示选区已失效，翻译按钮点了不弹面板。
+    selectionText: () -> String?,
     onHighlight: (String) -> Unit,
     onNote: () -> Unit,
     onOpenAnnotations: () -> Unit,
@@ -1172,46 +1267,81 @@ private fun ReaderBottomBar(
     onNext: () -> Unit,
 ) {
     ReaderBottomPill {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.Center,
-        ) {
+        // 进度条贴顶、不参与内容高度：Compact 档要把两行文字放进 64dp 的胶囊里，
+        // 让它按流式再吃掉 2dp，第二行字底就会被裁掉。
+        Box(modifier = Modifier.fillMaxSize()) {
+            // 视觉装饰：这根 2dp 进度条只给氛围，权威进度是右侧「全书约xx% · n / m」文本。
+            // 不 clear 的话 M3 会给它挂一个无名称的 ProgressBarRangeInfo，TalkBack 先念
+            // 「百分之八十，进度条」再念文本，同一条信息播两遍（ACCESSIBILITY A2 / E3）。
+            // 清空语义只改无障碍语义树，不参与测量与绘制：尺寸、进度值、外观都不变。
             LinearWavyProgressIndicator(
-                progress = { overallPercent.coerceIn(0f, 1f) },
+                progress = { EpubBookProgress.legacyPercent(bookFraction).coerceIn(0f, 1f) },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(2.dp),
+                    .height(2.dp)
+                    .align(Alignment.TopCenter)
+                    .clearAndSetSemantics {},
             )
             if (selectionLength > 0) {
                 // 选区工具条替换翻页行，但底栏总高不变，避免正文重排导致页数变化。
-                EpubSelectionToolbar(
-                    selectedLength = selectionLength,
-                    onHighlight = onHighlight,
-                    onNote = onNote,
-                    onCopy = onCopySelection,
-                )
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    EpubSelectionToolbar(
+                        selectedLength = selectionLength,
+                        onHighlight = onHighlight,
+                        onNote = onNote,
+                        onCopy = onCopySelection,
+                        translationText = selectionText,
+                    )
+                }
             } else {
+                val mode = readerProgressBarMode(LocalDensity.current.fontScale)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxSize(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
                 ) {
                     IconButton(onClick = onPrevious, enabled = previousEnabled) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "上一页")
                     }
-                    Text(
-                        text = "全书 " + (overallPercent * 100f).roundToInt() + "% · " +
-                            (pageIndex + 1) + " / " + pageCount,
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (mode == ReaderProgressBarMode.Compact) {
+                        // 两行各占一行高（labelMedium 行高 16sp：1.5 倍 24dp、2.0 倍 32dp），
+                        // 2.0 倍时正好填满 64dp；横向只受较长那行约束，页码不会再被挤掉。
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = progressPercentText(bookFraction),
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                            )
+                            Text(
+                                text = progressPageText(pageIndex, pageCount),
+                                style = AppType.compactNumber,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = progressLabelText(bookFraction, pageIndex, pageCount),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                     IconButton(onClick = onNext, enabled = nextEnabled) {
                         Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "下一页")
                     }
-                    TextButton(onClick = onOpenAnnotations) { Text("标注") }
+                    if (bottomBarShowsAnnotationShortcut(mode)) {
+                        TextButton(onClick = onOpenAnnotations) { Text("标注") }
+                    }
                 }
             }
         }
@@ -1305,6 +1435,146 @@ internal fun initialPageFor(
         ?: EpubPageIndex.pageForBlockLine(layout, locator.blockIndex)
         ?: EpubPageIndex.clampPage(fallbackPage, layout.pageCount)
 }
+
+/**
+ * 这次排版交付是否真的代表 [chapterIndex] 章：章号要和 controller 的当前章一致，
+ * 布局还必须是 controller 现在持有的那一份（对象身份，不是 href 字符串）。
+ *
+ * 章号取自 controller，而不是拿 [layout] 的 href 反查 spine：同一文件可以在 spine 里出现多次
+ * （复用章节），按 href 反查只会命中第一条下标，于是复用章的页永远"不属于自己"，进度一格都写不进去。
+ * 布局用身份判等，是因为上一轮排版的陈旧交付章号和 href 都可能与当前完全一致，
+ * 只有对象身份能证明它不是历史结果。
+ */
+internal fun acceptLayoutChapter(
+    controllerChapter: Int,
+    chapterIndex: Int,
+    layoutIsCurrent: Boolean,
+): Boolean = layoutIsCurrent && controllerChapter == chapterIndex
+
+/**
+ * 这次 [EpubLayoutConfig] 变化是否已经让旧页号失效、必须按 locator 重新找位置。
+ *
+ * 不是只比字号和行高：旋转、分屏、折叠屏展开只改视口尺寸，页数照样变；
+ * 继续拿旧页号找位置会跳到别的段落，还会把错误的全书比例写进库。
+ * 整份配置判等，顺带覆盖内边距与正文宽高。
+ */
+internal fun needsLocatorAnchor(previous: EpubLayoutConfig?, current: EpubLayoutConfig): Boolean =
+    previous != null && previous != current
+
+/**
+ * 重排后的落点页（纯决策，优先级从高到低）：
+ * 1. [anchorPage]：重排前那一页的 locator 在新布局里重新定位到的页；
+ * 2. [requestLocatorPage]：章节请求带的 locator 命中页；
+ * 3. 没有章节请求时，保留 controller 的当前页 [currentPageIndex]；
+ * 4. 请求只给了章、没给页时落在末页——"上一页"跨章回退的语义，空章 clamp 到 0；
+ * 5. 其余情况用请求里的页码。
+ */
+internal fun reflowTargetPage(
+    anchorPage: Int?,
+    requestLocatorPage: Int?,
+    requestPresent: Boolean,
+    requestPage: Int?,
+    currentPageIndex: Int,
+    pageCount: Int,
+): Int {
+    if (anchorPage != null) return anchorPage
+    if (requestLocatorPage != null) return requestLocatorPage
+    if (!requestPresent) return currentPageIndex
+    return requestPage ?: (pageCount - 1).coerceAtLeast(0)
+}
+
+/**
+ * UI 与进度使用的「有效页数」：0 页章也必须算作 1 页。
+ *
+ * 空章没有页可画，但底栏、进度保存和翻页都需要一个页号。合成 1 页后
+ * 「全书约100% · 1 / 1」才显示得出来，[app.particlebook.android.ui.data.ReadingProgress.saveEpubProgress]
+ * 收到的也才是 page=0 / pages=1 这种合法组合（total<=0 会被 ProgressCoordinator 直接丢弃）。
+ * 真实页数（>=1）原样返回。
+ */
+internal fun progressPageCount(layoutPageCount: Int): Int = layoutPageCount.coerceAtLeast(1)
+
+/**
+ * 底栏翻页行在当前字体缩放下的排布档位。
+ *
+ * 这一行里两个 48dp 图标按钮是硬开销，剩下的宽度全给「全书约80% · 1 / 1」；而这段文字按 sp 走，
+ * 系统字体放大后它会跟着变宽：2.0 倍时约 196dp，360dp 机型扣掉按钮与底栏内边距只剩 184dp，
+ * 末尾页码先被 ellipsis 吃掉——「翻到第几页」正是底栏唯一的页码反馈，不能丢。
+ * 拆成上下两行后，单行最长只受「全书约100%」约束（约 120dp），320dp 机型也放得下。
+ *
+ * 阈值取 1.5：仓库里大字号改布局的既有先例同样是 1.5（FindScreen.discoverEntryLayoutFor），
+ * 且 1.5 以下单行文案按最窄机型算仍放得下。
+ */
+internal enum class ReaderProgressBarMode {
+    /** 常规字号：进度与页码同一行，「标注」入口也留在这一行。 */
+    Inline,
+
+    /** 大字号：进度与页码拆成上下两行，各自独占一行宽度。 */
+    Compact,
+}
+
+internal const val READER_PROGRESS_BAR_COMPACT_FONT_SCALE = 1.5f
+
+internal const val READER_TOP_BAR_COMPACT_FONT_SCALE = 1.5f
+
+/** 五个顶栏动作的完整清单；大字号档把后两项移进溢出菜单，不增不减。 */
+internal val READER_TOP_BAR_ACTION_LABELS = listOf("目录", "阅读设置", "朗读", "添加书签", "标注")
+
+internal fun readerTopBarCompact(fontScale: Float): Boolean =
+    fontScale >= READER_TOP_BAR_COMPACT_FONT_SCALE
+
+/** 大字号档溢出菜单里的动作；Inline 档为空。 */
+internal fun readerTopBarOverflowLabels(fontScale: Float): List<String> =
+    if (readerTopBarCompact(fontScale)) listOf("添加书签", "标注") else emptyList()
+
+/** 当前档位真正可触达的动作清单，用于钉住“搬进菜单但一个不丢”。 */
+internal fun readerTopBarActionLabels(fontScale: Float): List<String> =
+    if (readerTopBarCompact(fontScale)) {
+        listOf("目录", "阅读设置", "朗读") + readerTopBarOverflowLabels(fontScale)
+    } else {
+        READER_TOP_BAR_ACTION_LABELS
+    }
+
+internal fun readerProgressBarMode(fontScale: Float): ReaderProgressBarMode =
+    if (fontScale >= READER_PROGRESS_BAR_COMPACT_FONT_SCALE) {
+        ReaderProgressBarMode.Compact
+    } else {
+        ReaderProgressBarMode.Inline
+    }
+
+/**
+ * 大字号下是否还显示底栏的「标注」按钮。
+ *
+ * 它和顶栏的「标注」是同一个回调（ReaderBottomBar 的 onOpenAnnotations 就是顶栏的
+ * openAnnotationList），属于重复入口；Compact 档两行文字要占满整行宽度，重复入口先让位，
+ * 动作仍可从顶栏触达。Inline 档宽度够，保留原来的位置与视觉。
+ */
+internal fun bottomBarShowsAnnotationShortcut(mode: ReaderProgressBarMode): Boolean =
+    mode == ReaderProgressBarMode.Inline
+
+/** 进度文案的前一半：「全书约80%」。比例不可用时仍保留「全书」，只把数字换成破折号。 */
+internal fun progressPercentText(bookFraction: Double?): String {
+    val wholePercent = EpubBookProgress.wholePercent(bookFraction)
+    return "全书" + (wholePercent?.let { "约$it%" } ?: "—")
+}
+
+/** 进度文案的后一半：「1 / 1」。页码从 1 数起，空章合成页也走这里，所以 0 页章显示 1 / 1。 */
+internal fun progressPageText(pageIndex: Int, pageCount: Int): String =
+    "${pageIndex + 1} / $pageCount"
+
+/** 单行档的完整文案；与拆行档共用同两个取数函数，避免两处各写一套格式。 */
+internal fun progressLabelText(bookFraction: Double?, pageIndex: Int, pageCount: Int): String =
+    progressPercentText(bookFraction) + " · " + progressPageText(pageIndex, pageCount)
+
+/**
+ * 底栏门控的页数/页码部分：显示页数必须等于当前章的**有效**页数（0 页章按 1 页算），
+ * 页码必须正好是当前页。章节是否陈旧由调用方另比 href，布局是否陈旧由 acceptLayoutChapter 负责。
+ */
+internal fun bottomBarPageMatches(
+    displayedPages: Int,
+    displayedPage: Int,
+    layoutPageCount: Int,
+    pageIndex: Int,
+): Boolean = displayedPages == progressPageCount(layoutPageCount) && displayedPage == pageIndex
 
 /**
  * TOC 扁平化成 href → 章节标题，供标注导出给每章起名。
