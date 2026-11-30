@@ -8,6 +8,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -17,6 +20,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -76,14 +81,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import app.particlebook.android.data.LibraryRuntime
 import app.particlebook.android.data.ReadingSessionRecorder
@@ -1489,73 +1495,92 @@ private fun NavCapsule(
         // 描边走 outlineVariant：白色描边在浅色方案里等于隐形，深浅两套都要有轮廓。
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
-        Row(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = Spacing.sm),
-            verticalAlignment = Alignment.CenterVertically,
         ) {
-            TopLevel.entries.forEachIndexed { index, destination ->
-                val selected = tabIndex == index
-                val contentColor = if (selected) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                }
-                val itemModifier = Modifier
-                    .weight(1f)
+            val itemWidth = maxWidth / TopLevel.entries.size.toFloat()
+            // 胶囊在 RTL 下从右往左排；指示条用绝对 offset，负方向从 End 对齐往左滑。
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            val visualIndex = if (rtl) TopLevel.entries.lastIndex - tabIndex else tabIndex
+            val indicatorOffset by animateDpAsState(
+                targetValue = itemWidth * visualIndex * (if (rtl) -1f else 1f),
+                animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                label = "navCapsuleIndicator",
+            )
+            Box(
+                modifier = Modifier
+                    .align(if (rtl) Alignment.CenterEnd else Alignment.CenterStart)
+                    .offset(x = indicatorOffset)
+                    .width(itemWidth)
                     .height(itemHeight)
                     .clip(CircleShape)
-                    .background(
-                        if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                    )
-                    .selectable(
-                        selected = selected,
-                        role = Role.Tab,
-                        onClick = { onTabSelected(index) },
-                    )
-                    .padding(horizontal = 2.dp)
-                if (largeFont) {
-                    Column(
-                        modifier = itemModifier,
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (selected) destination.selectedIcon else destination.icon,
-                            contentDescription = null,
-                            tint = contentColor,
-                            modifier = Modifier.size(24.dp),
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = destination.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = contentColor,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+            )
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TopLevel.entries.forEachIndexed { index, destination ->
+                    val selected = tabIndex == index
+                    val contentColor = if (selected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
                     }
-                } else {
-                    Row(
-                        modifier = itemModifier,
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = if (selected) destination.selectedIcon else destination.icon,
-                            contentDescription = null,
-                            tint = contentColor,
-                            modifier = Modifier.size(24.dp),
+                    val itemModifier = Modifier
+                        .weight(1f)
+                        .height(itemHeight)
+                        .clip(CircleShape)
+                        .selectable(
+                            selected = selected,
+                            role = Role.Tab,
+                            onClick = { onTabSelected(index) },
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = destination.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = contentColor,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                        .padding(horizontal = 2.dp)
+                    if (largeFont) {
+                        Column(
+                            modifier = itemModifier,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (selected) destination.selectedIcon else destination.icon,
+                                contentDescription = null,
+                                tint = contentColor,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = destination.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = contentColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = itemModifier,
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (selected) destination.selectedIcon else destination.icon,
+                                contentDescription = null,
+                                tint = contentColor,
+                                modifier = Modifier.size(24.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = destination.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = contentColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
             }
