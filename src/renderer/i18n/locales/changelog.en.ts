@@ -1,5 +1,7 @@
 export const enChangelog: Record<string, string> = {
   // Android P1 · unreleased
+  // ── 2026-11-30：书架顶栏滚动闪黑 ──
+  '修复安卓版书架上下滚动时顶栏闪一下黑色：顶栏与筛选条共用一层纸色背景，展开态保持 surface 颜色、只把透明度从 0 收到 86%，不再让 Material3 对透明黑做颜色插值；滚动到顶和滑入内容两个方向都不再出现暗带。': 'Fixed the Android library top bar flashing black while scrolling. The top bar and filter strip now use the same paper-colored background: the expanded state keeps the surface color and only its opacity moves from 0 to 86%, so Material3 no longer interpolates from transparent black. Scrolling up into the content and back to the top both avoid the dark band.',
   // ── 2026-11-30：MOBI / AZW3 / DOCX / CBZ / CBR 接入 ──
   '安卓版新增 MOBI、AZW3、DOCX 与漫画 CBZ、CBR 支持：五种格式可导入书架、出现在格式筛选与「支持的格式」说明里，也能从系统「打开方式」直接打开；文本类三种自动建立全文搜索索引，漫画只有页图像不建索引。': 'Android now supports MOBI, AZW3, DOCX and the CBZ and CBR comic archives. All five import into the library, appear in the format filter and the supported-formats note, and open directly from system Open with. The three text formats build a full-text search index automatically; comics contain page images only and are not indexed.',
   '安卓版漫画书架封面取压缩包第一页：CBZ、CBR 首次显示时从首页图像生成 3:4 封面并写入封面缓存，打不开的包回退到无封面样式，不阻塞书架滚动。': 'Android comic covers now come from the first page inside the archive. CBZ and CBR books render a 3:4 cover from page one the first time they appear and cache it, while an unreadable archive falls back to the coverless style without blocking the library scroll.',

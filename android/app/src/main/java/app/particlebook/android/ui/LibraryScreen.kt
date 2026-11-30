@@ -528,7 +528,21 @@ internal fun LibraryScreen(
     }
 
     // 顶栏滚动状态：>24dp 后容器变 surface@86% 并淡入 16sp 标题（§17.2.1）。
-    val scrolled = remember { derivedStateOf { gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 24 } }
+    val scrolled = remember {
+        derivedStateOf {
+            shelfTopBarCollapsed(
+                firstVisibleItemIndex = gridState.firstVisibleItemIndex,
+                firstVisibleItemScrollOffset = gridState.firstVisibleItemScrollOffset,
+            )
+        }
+    }
+    // 筛选条与顶栏共用同一条 0↔86% 透明度曲线：顶栏由 M3 对 containerColor 做弹簧动画，
+    // 筛选条自己驱动 alpha（只改 float，不经过 Color 插值），两者同帧、同 RGB、同终值。
+    val filterBarScrimAlpha by animateFloatAsState(
+        targetValue = if (scrolled.value) SHELF_TOP_BAR_COLLAPSED_ALPHA else 0f,
+        animationSpec = Motion.enterFade<Float>(),
+        label = "shelfFilterBarScrim",
+    )
 
     Scaffold(
         modifier = modifier
@@ -610,12 +624,12 @@ internal fun LibraryScreen(
                             .fillMaxWidth()
                             .background(
                                 when {
-                                    // 搜索栏是不透明 surface，筛选条必须同色，不能沿用滚动后的 0.86 半透明，
+                                    // 搜索栏是不透明 surface，筛选条必须同色，不能沿用滚动后的半透明，
                                     // 否则会在搜索栏与渐变之间出现第三条色阶。
                                     searchActive -> MaterialTheme.colorScheme.surface
                                     compactLandscape -> MaterialTheme.colorScheme.surface
-                                    scrolled.value -> MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)
-                                    else -> Color.Transparent
+                                    // 正常竖屏：alpha 与顶栏同曲线，RGB 恒为 surface。
+                                    else -> MaterialTheme.colorScheme.surface.copy(alpha = filterBarScrimAlpha)
                                 },
                             )
                             .padding(horizontal = Spacing.screen),
@@ -1225,11 +1239,7 @@ private fun ShelfTopBar(
     onReadingStatsClick: () -> Unit,
     onDownloadsClick: () -> Unit,
 ) {
-    val container = if (collapsed) {
-        MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)
-    } else {
-        Color.Transparent
-    }
+    val surface = MaterialTheme.colorScheme.surface
     val titleAlpha by animateFloatAsState(
         targetValue = if (collapsed) 1f else 0f,
         animationSpec = Motion.enterFade<Float>(),
@@ -1259,7 +1269,11 @@ private fun ShelfTopBar(
                 onDownloadsClick = onDownloadsClick,
             )
         },
-        colors = TopAppBarDefaults.topAppBarColors(containerColor = container),
+        // 两端都用 RGB=surface 的颜色，只让 alpha 在 0↔86% 间变化；不能再传透明黑，
+        // 否则 M3 的颜色动画会在中段插值出灰黑色。
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = shelfTopBarScrim(collapsed = collapsed, surface = surface),
+        ),
     )
 }
 
