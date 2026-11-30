@@ -89,7 +89,6 @@ import app.particlebook.android.data.LibraryRuntime
 import app.particlebook.android.data.ReadingSessionRecorder
 import app.particlebook.android.reader.ReaderLocator
 import app.particlebook.android.reader.search.SearchIndexFormat
-import app.particlebook.android.reader.search.SearchIndexing
 import app.particlebook.android.ui.about.AboutJson
 import app.particlebook.android.ui.about.ChangelogScreen
 import app.particlebook.android.ui.about.LicensesScreen
@@ -98,6 +97,7 @@ import app.particlebook.android.ui.data.Book
 import app.particlebook.android.ui.data.BookFormat
 import app.particlebook.android.ui.data.DownloadLocation
 import app.particlebook.android.ui.data.SearchIndexBackfill
+import app.particlebook.android.ui.data.SearchIndexRequests
 import app.particlebook.android.ui.data.LibraryCatalogBridge
 import app.particlebook.android.ui.data.LibraryStore
 import app.particlebook.android.ui.data.ReadingProgress
@@ -109,7 +109,6 @@ import app.particlebook.android.ui.discover.CategoryListScreen
 import app.particlebook.android.ui.discover.DiscoverRepositoryProvider
 import app.particlebook.android.ui.discover.PopularScreen
 import app.particlebook.android.ui.shelf.ShelfSelectionScope
-import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -476,7 +475,7 @@ fun ParticleBookApp(
             }
             for (book in pending) {
                 val format = SearchIndexBackfill.formatOf(book) ?: continue
-                SearchIndexing.request(appContext, book.id, format, File(book.filePath))
+                SearchIndexRequests.request(appContext, book, format)
             }
         }
     }
@@ -524,7 +523,7 @@ fun ParticleBookApp(
                 )
             }.getOrDefault(false)
             if (!indexed) {
-                SearchIndexing.request(appContext, book.id, format, File(book.filePath))
+                SearchIndexRequests.request(appContext, book, format)
             }
         }
     }

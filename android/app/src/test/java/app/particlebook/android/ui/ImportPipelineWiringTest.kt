@@ -11,7 +11,7 @@ import org.junit.Test
  *
  * 纯函数测试只能证明「汇总/回填计划」的语义；这几条接线是纯函数覆盖不到的：
  * 1. 选择器必须是多选（OpenMultipleDocuments），退回单选就没有批量导入；
- * 2. 导入成功与书架首载都必须真的把书交给 EpubSearchIndexing，否则文案说自动建索引、
+ * 2. 导入成功与书架首载都必须真的把书交给 SearchIndexRequests（canonical id + DB 行），否则文案说自动建索引、
  *    实际仍然要打开书；
  * 3. 详情弹层的元数据写路径必须接在书架数据源上（跨 agent 的接线点，靠源码锚点防回归）。
  */
@@ -60,8 +60,8 @@ class ImportPipelineWiringTest {
         val source = appRoot()
 
         assertTrue(
-            "导入成功路径必须调用统一的 SearchIndexing.request",
-            source.contains("SearchIndexing.request("),
+            "导入成功路径必须调用统一的 SearchIndexRequests.request",
+            source.contains("SearchIndexRequests.request("),
         )
         assertTrue(
             "回填必须走纯函数 SearchIndexBackfill.plan 选书",

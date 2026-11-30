@@ -80,7 +80,6 @@ import app.particlebook.android.reader.epub.EpubSelection
 import app.particlebook.android.reader.epub.EpubTocTarget
 import app.particlebook.android.reader.epub.layout.EpubChapterLayout
 import app.particlebook.android.reader.epub.layout.EpubLayoutConfig
-import app.particlebook.android.reader.search.EpubSearchIndexing
 import app.particlebook.android.reader.epub.layout.StaticLayoutBlockMeasurer
 import app.particlebook.android.reader.epub.parser.EpubArchive
 import app.particlebook.android.reader.epub.perf.EpubPerfEvent
@@ -90,6 +89,7 @@ import app.particlebook.android.reader.epub.render.EpubPageIndex
 import app.particlebook.android.reader.epub.render.EpubPageView
 import app.particlebook.android.reader.epub.render.EpubSelectionRange
 import app.particlebook.android.reader.export.AnnotationExportPlanner
+import app.particlebook.android.reader.search.SearchIndexFormat
 import app.particlebook.android.reader.tts.AndroidTtsSpeaker
 import app.particlebook.android.reader.tts.TtsPlayback
 import app.particlebook.android.reader.tts.TtsPlaybackState
@@ -97,6 +97,7 @@ import app.particlebook.android.reader.tts.TtsSentence
 import app.particlebook.android.reader.tts.TtsText
 import app.particlebook.android.ui.data.Book
 import app.particlebook.android.ui.data.ReadingProgress
+import app.particlebook.android.ui.data.SearchIndexRequests
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -373,7 +374,7 @@ fun EpubReaderScreen(
             }
             openState = EpubOpenState.Ready
             // 跨书全文索引：打开即后台建/更新，失败只记日志（搜索页据此说明「这本书还没索引」）。
-            EpubSearchIndexing.request(context, book.id, File(book.filePath))
+            SearchIndexRequests.request(context, book, SearchIndexFormat.Epub)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (throwable: Throwable) {
