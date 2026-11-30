@@ -11,7 +11,8 @@ import java.util.Locale
  *
  * 优先级：zlib:<bookId> > sha256:<64hex> > saf-uri:<sha256(uri)> > fp:<size>-<hash> > legacy:<旧id>。
  * 数字 id 永不变：迁移时旧 books.json 的 id 原样写入 books.id；stable_key 只用于跨来源认领，
- * 不替代自增 id。fp: 是临时身份，后续拿到完整 SHA-256 时应升级为 sha256:（见 docs）。
+ * 不替代自增 id。身份在创建时按当时的 tags 选择并固化，之后不自动升级或 rekey；fp: 只是创建时的
+ * 一种选择，后来拿到完整 SHA-256 也不会自动改写。
  */
 object StableKey {
     const val ZLIB_PREFIX = "zlib:"
@@ -68,6 +69,17 @@ object StableKey {
         val fp = tagValue(tags, FINGERPRINT_PREFIX) ?: return null
         // fp:<size>-<sha256>；兼容只有 hash 的旧数据。
         return normalizeSha256(fp.substringAfterLast('-', missingDelimiterValue = fp))
+    }
+
+    /**
+     * 读持久化的 stableKey。只接受 String；外层空白先 trim，空白、字面 null（忽略大小写）
+     * 和非法类型返回 null。未知前缀仍按不透明身份保留，不在读取层按 tags 重算或限制 raw id。
+     */
+    fun readPersistedIdentity(raw: Any?): String? {
+        val text = raw as? String ?: return null
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) return null
+        return trimmed
     }
 
     /** PB-008 目标格式（不含 mobi/azw 等未承诺格式）。 */

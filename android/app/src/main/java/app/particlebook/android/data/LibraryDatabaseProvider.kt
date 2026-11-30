@@ -1,6 +1,10 @@
 package app.particlebook.android.data
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.util.Log
+import app.particlebook.android.data.backup.LibraryBackupLayout
+import app.particlebook.android.data.backup.RestoreCoordinator
 import java.io.File
 
 /**
@@ -38,6 +42,9 @@ object LibraryDatabaseProvider {
 
     private fun openLocked(appContext: Context): SqliteLibraryRepository {
         repository?.let { return it }
+        // 书库恢复的唯一安全窗口：此刻本进程还没有任何 SQLite 连接，
+        // 换入/回滚只能发生在 LibraryDatabase 创建之前。
+        applyPendingRestoreLocked(appContext)
         val helper = LibraryDatabase(appContext)
         try {
             val repo = helper.repository()
@@ -48,6 +55,17 @@ object LibraryDatabaseProvider {
             helper.close()
             throw error
         }
+    }
+
+    /**
+     * 启动期唯一一次「先换库、后开库」的入口：在任何线程 prewarm/打开数据库之前调用。
+     *
+     * 只做待恢复标记检查与换入，不创建 LibraryDatabase；重复调用在已初始化后直接返回。
+     * 这样 UI 首帧读到的 books.json 与随后打开的 SQLite 一定来自同一份恢复结果，
+     * 不会出现「书架已换、DB 还是旧」的进程内分裂。
+     */
+    fun applyPendingRestoreBeforeStartup(context: Context) = synchronized(lock) {
+        if (repository == null) applyPendingRestoreLocked(context.applicationContext)
     }
 
     /** 未初始化时直接失败，避免调用方静默拿到空库。 */
@@ -92,6 +110,86 @@ object LibraryDatabaseProvider {
         }.getOrNull()
     }
 
+    /**
+     * 启动期应用待恢复的书库；线程持有 [lock]，异常一律吞掉。
+     *
+     * 恢复失败绝不能拦住开库：失败详情写进 last-restore.json，由设置页展示，
+     * 用户此时看到的是一个完整可用的旧书库。
+     */
+    private fun applyPendingRestoreLocked(appContext: Context) {
+        runCatching {
+            RestoreCoordinator(
+                LibraryBackupLayout(
+                    dataDir = appContext.filesDir,
+                    databaseDir = databaseDirectory(appContext),
+                ),
+            ).applyPendingIfAny()
+        }.onFailure { error ->
+            Log.w(TAG, "applyPendingRestore failed", error)
+        }
+    }
+
+    /** SQLite 主库目录：Android 上是 `filesDir/databases`，与 books.json 不是同一层。 */
+    private fun databaseDirectory(context: Context): File =
+        context.getDatabasePath(LibrarySchema.DATABASE_NAME).parentFile ?: context.filesDir
+
+    /**
+     * R8 书库备份：产出一个可以单独打包的数据库快照。
+     *
+     * 为什么不直接打包 live 主库：框架连接池里可能有活跃读者，此时
+     * `PRAGMA wal_checkpoint(TRUNCATE)` 会返回 busy，主库旁边仍留着 -wal；
+     * 而备份格式规定不含 -wal/-shm。所以复制一份再在副本上 checkpoint：
+     * 副本没有并发读者，checkpoint 必然成功，quick_check 也在这里跑一遍。
+     *
+     * 快照放在 cacheDir 的独立子目录（前缀 library-backup-db），调用方用完必须整目录删除；
+     * 库尚未打开、主库不存在或复制/自检失败时返回 null。
+     */
+    fun prepareBackupSnapshot(context: Context): File? = synchronized(lock) {
+        val appContext = context.applicationContext
+        val source = appContext.getDatabasePath(LibrarySchema.DATABASE_NAME)
+        if (!source.isFile) return@synchronized null
+        database?.let { helper ->
+            runCatching {
+                helper.writableDatabase
+                    .rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)
+                    .use { cursor -> cursor.moveToFirst() }
+            }.onFailure { error -> Log.w(TAG, "snapshot live checkpoint failed", error) }
+        }
+        val directory = File(appContext.cacheDir, SNAPSHOT_DIR_PREFIX + System.currentTimeMillis())
+        if (!directory.mkdirs() && !directory.isDirectory) return@synchronized null
+        return@synchronized runCatching {
+            val copy = File(directory, source.name)
+            source.copyTo(copy, overwrite = true)
+            listOf("-wal", "-shm").forEach { suffix ->
+                val sidecar = File(source.parentFile, source.name + suffix)
+                if (sidecar.isFile) sidecar.copyTo(File(directory, sidecar.name), overwrite = true)
+            }
+            val snapshot = SQLiteDatabase.openDatabase(
+                copy.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READWRITE,
+            )
+            try {
+                snapshot.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { it.moveToFirst() }
+                snapshot.rawQuery("PRAGMA quick_check", null).use { cursor ->
+                    if (cursor.moveToFirst() && cursor.getString(0) != "ok") {
+                        error("quick_check 未通过：" + cursor.getString(0))
+                    }
+                }
+            } finally {
+                snapshot.close()
+            }
+            listOf("-wal", "-shm").forEach { suffix ->
+                File(directory, source.name + suffix).delete()
+            }
+            copy
+        }.getOrElse { error ->
+            Log.w(TAG, "prepareBackupSnapshot failed", error)
+            directory.deleteRecursively()
+            null
+        }
+    }
+
     /** 一次性迁移的便捷入口；语义见 [LegacyMigrationRunner.run]。 */
     fun migrateLegacy(
         context: Context,
@@ -104,4 +202,7 @@ object LibraryDatabaseProvider {
         database = null
         repository = null
     }
+
+    private const val TAG = "LibraryDatabaseProvider"
+    private const val SNAPSHOT_DIR_PREFIX = "library-backup-db"
 }

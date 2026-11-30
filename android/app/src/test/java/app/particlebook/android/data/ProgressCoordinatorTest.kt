@@ -50,6 +50,83 @@ class ProgressCoordinatorTest {
         bookId = id, locatorJson = ReaderLocator.Pdf(page).encode(), page = page, totalPages = 10,
     )
 
+    private fun epub(page: Int, fraction: Double?, id: Long = 1L) = ProgressSnapshot(
+        bookId = id,
+        locatorJson = ReaderLocator.Epub("chapter.xhtml", blockIndex = 0).encode(),
+        page = page,
+        totalPages = 10,
+        bookFraction = fraction,
+    )
+
+    @Test(timeout = 5_000)
+    fun epubFractionUpgradeOnSamePageIsNotDeduped() = runBlocking {
+        val store = ControlledStore()
+        val coordinator = ProgressCoordinator(store, emptyMap(), this)
+        val locator = ReaderLocator.Epub("chapter.xhtml", blockIndex = 0)
+        assertTrue(coordinator.enqueueLocation(1, locator, 3, 10))
+        assertTrue(coordinator.enqueueLocation(1, locator, 3, 10, 0.5))
+        // The same fraction repeated is still a no-op; only the first upgrade is written.
+        assertTrue(coordinator.enqueueLocation(1, locator, 3, 10, 0.5))
+        assertTrue(coordinator.flush())
+        assertEquals(listOf("put:1:3", "put:1:3", "flush"), store.operations)
+        assertEquals(0.5, store.snapshot(1)?.bookFraction!!, 0.0)
+        assertEquals(0.5, coordinator.snapshot(1)?.bookFraction!!, 0.0)
+        assertTrue(coordinator.close())
+    }
+
+    @Test(timeout = 5_000)
+    fun syntheticEmptyChapterPageIsStoredAsOneOfOneAndFinished() = runBlocking {
+        val store = ControlledStore()
+        val coordinator = ProgressCoordinator(store, emptyMap(), this)
+        // 0 页末章的合成页：page=0 / total=1 / book_fraction=1.0。这是唯一合法的落库形态，
+        // page 不能因为 total=1 被写成 null，fraction 也不能被 total<=1 的旧口径吞掉。
+        val locator = ReaderLocator.Epub("chapter-last.xhtml", blockIndex = 0, charOffset = 0)
+        assertTrue(coordinator.enqueueLocation(1, locator, page = 0, total = 1, bookFraction = 1.0))
+        assertTrue(coordinator.flush())
+
+        val stored = requireNotNull(store.snapshot(1))
+        assertEquals(0, stored.page)
+        assertEquals(1, stored.totalPages)
+        assertEquals(1.0, stored.bookFraction!!, 0.0)
+        // percent 是章内页起点（0/1），只作外观列，EPUB 完成判定不看它。
+        assertEquals(0.0, stored.percent!!, 0.0)
+        assertTrue(stored.hasProgress())
+        assertTrue(stored.isFinished())
+        // 内存快照与落库行一致，书架订阅到的是同一份。
+        assertEquals(stored, coordinator.snapshot(1))
+        assertTrue(coordinator.close())
+    }
+
+    @Test(timeout = 5_000)
+    fun enqueueSnapshotKeepsValidEpubFraction() = runBlocking {
+        val store = ControlledStore()
+        val coordinator = ProgressCoordinator(store, emptyMap(), this)
+        assertTrue(coordinator.enqueue(epub(3, 0.25)))
+        assertTrue(coordinator.flush())
+        assertEquals(0.25, store.snapshot(1)?.bookFraction!!, 0.0)
+        assertTrue(coordinator.close())
+    }
+
+    @Test(timeout = 5_000)
+    fun nonEpubOrInvalidFractionIsStoredAsNull() = runBlocking {
+        val store = ControlledStore()
+        val coordinator = ProgressCoordinator(store, emptyMap(), this)
+        assertTrue(coordinator.enqueueLocation(1, ReaderLocator.Pdf(3), 3, 10, 0.5))
+        assertTrue(coordinator.enqueueLocation(2, ReaderLocator.Epub("chapter.xhtml", 0), 3, 10, Double.NaN))
+        assertTrue(coordinator.enqueue(ProgressSnapshot(
+            bookId = 3,
+            locatorJson = ReaderLocator.Pdf(1).encode(),
+            page = 1,
+            totalPages = 10,
+            bookFraction = 0.5,
+        )))
+        assertTrue(coordinator.flush())
+        assertNull(store.snapshot(1)?.bookFraction)
+        assertNull(store.snapshot(2)?.bookFraction)
+        assertNull(store.snapshot(3)?.bookFraction)
+        assertTrue(coordinator.close())
+    }
+
     @Test(timeout = 5_000)
     fun oldPutCompletionDoesNotRollBackNewSnapshot() = runBlocking {
         val store = ControlledStore()

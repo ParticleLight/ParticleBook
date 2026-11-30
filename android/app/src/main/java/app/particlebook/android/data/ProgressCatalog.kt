@@ -117,8 +117,14 @@ internal class ProgressCatalog(
         pendingRemovals.clear()
     }
 
-    fun enqueue(bookId: Long, locator: ReaderLocator, page: Int, total: Int) {
-        coordinator?.enqueueLocation(bookId, locator, page, total)
+    fun enqueue(
+        bookId: Long,
+        locator: ReaderLocator,
+        page: Int,
+        total: Int,
+        bookFraction: Double? = null,
+    ) {
+        coordinator?.enqueueLocation(bookId, locator, page, total, bookFraction)
     }
 
     suspend fun flush(): Boolean = coordinator?.flush() ?: true

@@ -1,10 +1,16 @@
 package app.particlebook.android.data
 
 import app.particlebook.android.reader.ReaderLocator
+import app.particlebook.android.reader.epub.EpubBookProgress
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** page 为 0 基；EPUB totalPages 是章内总页数，PDF 是文档总页数。 */
+/**
+ * page 为 0 基；EPUB totalPages 是章内总页数，PDF 是文档总页数。
+ *
+ * [bookFraction] 是 EPUB 独占的 0..1 全书比例；它只用于展示/完成判定，章内恢复仍用
+ * page/locator。TEXT/PDF 与旧数据没有该值时为 null，展示继续走原页码数学。
+ */
 data class ProgressSnapshot(
     val bookId: Long,
     val locatorJson: String = "",
@@ -13,8 +19,18 @@ data class ProgressSnapshot(
     val percent: Double? = null,
     val updatedAt: Long = 0L,
     val finishedAt: Long? = null,
+    val bookFraction: Double? = null,
 ) {
-    fun toRow(): ProgressRow = ProgressRow(bookId, locatorJson, page, totalPages, percent, updatedAt, finishedAt)
+    fun toRow(): ProgressRow = ProgressRow(
+        bookId = bookId,
+        locatorJson = locatorJson,
+        page = page,
+        totalPages = totalPages,
+        percent = percent,
+        updatedAt = updatedAt,
+        finishedAt = finishedAt,
+        bookFraction = bookFraction,
+    )
 
     /** 解码失败只影响恢复，不修改用于诊断的原始字符串。 */
     fun locator(): ReaderLocator? = ReaderLocator.decode(locatorJson)?.takeIf {
@@ -27,14 +43,42 @@ data class ProgressSnapshot(
         }
     }
 
+    /**
+     * EPUB 识别包含解码不了的旧/坏前缀：旧迁移写的是 {"kind":"epub"} JSON，
+     * P0 行是 epub|...，v1 行是 v1|epub|...。坏前缀仍按 EPUB 处理，只是全书比例未知。
+     */
+    fun isEpub(): Boolean {
+        if (locator() is ReaderLocator.Epub) return true
+        val raw = locatorJson.trim()
+        if (raw.startsWith("v1|epub|") || raw.startsWith("epub|")) return true
+        if (!raw.startsWith("{")) return false
+        val kind = EPUB_JSON_KIND.find(raw)?.groupValues?.getOrNull(1)
+        return kind.equals("epub", ignoreCase = true)
+    }
+
+    /** EPUB 只认显式、有限、0..1 的 bookFraction；旧 page/total 不能反推全书。 */
+    private fun validEpubFraction(): Double? = bookFraction?.takeIf { it.isFinite() && it in 0.0..1.0 }
+
     fun percentLabel(): String? {
+        if (isEpub()) {
+            val whole = EpubBookProgress.wholePercent(validEpubFraction())
+            return if (whole == null) "阅读中" else "已读 " + whole + "%"
+        }
         val total = totalPages ?: 0
         if (total <= 1) return null
         val current = (page ?: 0).coerceIn(0, total - 1)
         return "已读 " + ((current.toLong() + 1) * 100 / total) + "%"
     }
 
-    fun hasProgress(): Boolean = (totalPages ?: 0) > 1
+    /** EPUB 有有效章内页（含一章一页）即算阅读位置；坏前缀仍可保留位置但全书未知。 */
+    fun hasProgress(): Boolean {
+        if (isEpub()) {
+            val total = totalPages ?: 0
+            val current = page ?: return false
+            return total > 0 && current in 0 until total
+        }
+        return (totalPages ?: 0) > 1
+    }
 
     fun savedPage(): Int? {
         val total = totalPages ?: 0
@@ -43,15 +87,38 @@ data class ProgressSnapshot(
     }
 
     fun fraction(): Float? {
+        if (isEpub()) {
+            val valid = validEpubFraction() ?: return null
+            // Non-terminal EPUB positions must not round up to a full old Float bar:
+            // completion is decided by the strict Double isFinished(), not by this legacy view.
+            return EpubBookProgress.legacyPercent(valid)
+        }
         val total = totalPages ?: 0
         if (total <= 1) return null
         val current = (page ?: 0).coerceIn(0, total - 1)
         return ((current.toLong() + 1).toFloat() / total.toFloat()).coerceIn(0f, 1f)
     }
 
+    /** EPUB 的整数百分比；TEXT/PDF 不经过这个入口。 */
+    fun wholePercent(): Int? =
+        if (isEpub()) EpubBookProgress.wholePercent(validEpubFraction()) else null
+
+    /** EPUB 只认严格 1.0；TEXT/PDF 保持原 Hero 的 >=0.99 判定。 */
+    fun isFinished(): Boolean =
+        if (isEpub()) validEpubFraction() == 1.0 else (fraction() ?: 0f) >= 0.99f
+
     companion object {
+        private val EPUB_JSON_KIND = Regex("\"kind\"\\s*:\\s*\"([^\"]+)\"")
+
         fun fromRow(row: ProgressRow): ProgressSnapshot = ProgressSnapshot(
-            row.bookId, row.locatorJson, row.page, row.totalPages, row.percent, row.updatedAt, row.finishedAt,
+            bookId = row.bookId,
+            locatorJson = row.locatorJson,
+            page = row.page,
+            totalPages = row.totalPages,
+            percent = row.percent,
+            updatedAt = row.updatedAt,
+            finishedAt = row.finishedAt,
+            bookFraction = row.bookFraction,
         )
     }
 }

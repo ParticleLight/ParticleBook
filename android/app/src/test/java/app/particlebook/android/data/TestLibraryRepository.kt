@@ -114,6 +114,24 @@ internal class TestLibraryRepository : LibraryRepository {
         return true
     }
 
+    override fun removeAnnotationsForBooks(bookIds: Set<Long>, deletedAt: Long): Int {
+        if (bookIds.isEmpty()) return 0
+        return transaction {
+            var changed = 0
+            annotationMap.entries.toList().forEach { (id, row) ->
+                if (row.bookId in bookIds && row.deletedAt == null) {
+                    annotationMap[id] = row.copy(deletedAt = deletedAt, updatedAt = deletedAt)
+                    changed += 1
+                }
+            }
+            changed
+        }
+    }
+
+    /** 仅供测试检查原始标注行（含已软删行及其 deleted_at）。 */
+    internal fun annotationRowsForTest(): List<AnnotationRow> =
+        annotationMap.values.sortedBy { it.id }
+
     override fun downloads(): List<DownloadRow> = downloadMap.values.toList()
 
     override fun addDownload(row: DownloadRow): Long {

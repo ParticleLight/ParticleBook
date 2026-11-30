@@ -20,7 +20,19 @@ class SchemaStableKeyTest {
         assertTrue(sql.contains("CREATE INDEX IF NOT EXISTS idx_books_added_at"))
         assertTrue(sql.contains("CREATE INDEX IF NOT EXISTS idx_downloads_finished"))
         assertTrue(sql.contains("CREATE INDEX IF NOT EXISTS idx_search_docs_book"))
-        assertFalse("v1 不允许破坏性 DROP", sql.contains("DROP TABLE"))
+        assertFalse("schema 不允许破坏性 DROP", sql.contains("DROP TABLE"))
+    }
+
+    @Test
+    fun schemaV2AddsNullableBookFractionWithoutRebuild() {
+        assertEquals(2, LibrarySchema.VERSION)
+        assertEquals("schema.upgrade.v2", LibrarySchema.UPGRADE_V2_AUDIT_KEY)
+        assertTrue(LibrarySchema.CREATE_PROGRESS.contains("book_fraction REAL"))
+        assertFalse(
+            "book_fraction 必须可空，旧进度不补值",
+            LibrarySchema.CREATE_PROGRESS.contains("book_fraction REAL NOT NULL"),
+        )
+        assertFalse("v1→v2 不允许重建或丢弃旧进度", LibrarySchema.CREATE_PROGRESS.contains("DROP"))
     }
 
     @Test

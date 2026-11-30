@@ -44,6 +44,15 @@ interface LibraryRepository {
     fun updateAnnotation(row: AnnotationRow): Boolean
     fun removeAnnotation(annotationId: Long): Boolean
 
+    /**
+     * 批量软删 [bookIds] 的未删标注，返回实际变更行数。
+     *
+     * [bookIds] 必须是 canonical SQLite 书籍 ID，不能传书架 raw id；空集返回 0 且不访问数据库。
+     * 实现必须在单事务内分块（每批最多 500 个 id），同一 [deletedAt] 写入 deleted_at/updated_at，
+     * 已删行保持原时间戳；任一批失败回滚整个调用。
+     */
+    fun removeAnnotationsForBooks(bookIds: Set<Long>, deletedAt: Long): Int
+
     fun downloads(): List<DownloadRow>
     fun addDownload(row: DownloadRow): Long
 
@@ -148,6 +157,9 @@ class SqliteLibraryRepository(private val db: SQLiteDatabase) : LibraryRepositor
     /** 软删；只有真正从「未删」变为「已删」时返回 true，重复删除幂等返回 false。 */
     override fun removeAnnotation(annotationId: Long): Boolean =
         annotationDao.softDelete(annotationId, System.currentTimeMillis()) > 0
+
+    override fun removeAnnotationsForBooks(bookIds: Set<Long>, deletedAt: Long): Int =
+        annotationDao.softDeleteForBooks(bookIds, deletedAt)
 
     override fun downloads(): List<DownloadRow> = downloadDao.list()
 

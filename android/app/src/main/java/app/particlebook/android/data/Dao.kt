@@ -61,6 +61,15 @@ interface AnnotationDao {
 
     /** 软删且幂等；已删/不存在的行返回 0。 */
     fun softDelete(id: Long, deletedAt: Long): Int
+
+    /**
+     * 批量软删这些书的所有未删标注，返回实际从「未删」变为「已删」的行数。
+     *
+     * 空集返回 0 且不访问数据库；实现必须在单事务内按最多 500 个 id 分块，
+     * 每批的 `deleted_at` 与 `updated_at` 使用同一个 [deletedAt]。
+     * 已软删行不更新，原时间戳保持不变；任一批失败回滚整个调用。
+     */
+    fun softDeleteForBooks(bookIds: Set<Long>, deletedAt: Long): Int
 }
 
 interface DownloadDao {
@@ -312,6 +321,7 @@ class SqliteProgressDao(private val db: SQLiteDatabase) : ProgressDao {
         percent = cursor.doubleOrNull("percent"),
         updatedAt = cursor.long("updated_at"),
         finishedAt = cursor.longOrNull("finished_at"),
+        bookFraction = cursor.doubleOrNull("book_fraction"),
     )
 
     companion object {
@@ -336,6 +346,7 @@ class SqliteProgressDao(private val db: SQLiteDatabase) : ProgressDao {
             putDoubleOrNull("percent", row.percent)
             put("updated_at", row.updatedAt)
             putLongOrNull("finished_at", row.finishedAt)
+            putDoubleOrNull("book_fraction", row.bookFraction)
         }
         check(db.insertWithOnConflict(
             LibrarySchema.TABLE_PROGRESS, null, values, SQLiteDatabase.CONFLICT_REPLACE,
@@ -353,6 +364,8 @@ class SqliteProgressDao(private val db: SQLiteDatabase) : ProgressDao {
         }
     }
 }
+
+private const val ANNOTATION_DELETE_BATCH_SIZE = 500
 
 class SqliteAnnotationDao(private val db: SQLiteDatabase) : AnnotationDao {
     override fun add(row: AnnotationRow): Long {
@@ -413,6 +426,31 @@ class SqliteAnnotationDao(private val db: SQLiteDatabase) : AnnotationDao {
             "id = ? AND deleted_at IS NULL",
             arrayOf(id.toString()),
         )
+    }
+
+    override fun softDeleteForBooks(bookIds: Set<Long>, deletedAt: Long): Int {
+        if (bookIds.isEmpty()) return 0
+        val values = ContentValues().apply {
+            put("deleted_at", deletedAt)
+            put("updated_at", deletedAt)
+        }
+        var changed = 0
+        db.beginTransaction()
+        try {
+            bookIds.chunked(ANNOTATION_DELETE_BATCH_SIZE).forEach { batch ->
+                val placeholders = batch.joinToString(",") { "?" }
+                changed += db.update(
+                    LibrarySchema.TABLE_ANNOTATIONS,
+                    values,
+                    "book_id IN (" + placeholders + ") AND deleted_at IS NULL",
+                    batch.map { it.toString() }.toTypedArray(),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return changed
     }
 
     private fun mapAnnotation(cursor: Cursor): AnnotationRow = AnnotationRow(

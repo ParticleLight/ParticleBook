@@ -119,6 +119,9 @@ class LegacyLibraryReader(private val parser: LegacyJsonParser = OrgJsonParser()
             fileSize = asLong(raw["fileSize"] ?: raw["file_size"]) ?: 0L,
             addedAtRaw = asString(raw["addedAt"] ?: raw["added_at"]),
             tags = tags,
+            // camelCase 优先，空/脏值再尝试 snake_case；显式 key 不在读取层按 tags 重算。
+            stableKey = StableKey.readPersistedIdentity(raw["stableKey"])
+                ?: StableKey.readPersistedIdentity(raw["stable_key"]),
         )
     }
 

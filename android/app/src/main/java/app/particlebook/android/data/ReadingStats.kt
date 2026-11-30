@@ -3,6 +3,7 @@ package app.particlebook.android.data
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import kotlin.math.roundToInt
 
 /** 统计页的一根柱子：某个自然日的阅读时长与翻页数。 */
 data class ReadingDay(
@@ -47,6 +48,160 @@ data class ReadingStats(
      */
     val topBooks: List<ReadingBookStat> = emptyList(),
 )
+
+/**
+ * 设置页与统计页共用的阅读目标值（分钟）。
+ *
+ * 默认值与 [app.particlebook.android.settings.SettingsSchema] 的两个 int 键保持一致：
+ * 30 分钟/天、180 分钟/最近 7 天。0 表示该项关闭，不渲染对应进度行。
+ *
+ * [fromStored] 只做「缺设置时回默认值」和负数归零，不做上限夹取；上限由设置 schema 的
+ * 0..1440 / 0..10080 负责——统计页读到的已经是规范化后的值。
+ */
+data class ReadingGoals(
+    val dailyGoalMinutes: Int = DEFAULT_DAILY_GOAL_MINUTES,
+    val weeklyGoalMinutes: Int = DEFAULT_WEEKLY_GOAL_MINUTES,
+) {
+    companion object {
+        const val DEFAULT_DAILY_GOAL_MINUTES: Int = 30
+        const val DEFAULT_WEEKLY_GOAL_MINUTES: Int = 180
+
+        /** 设置页的预设档；0 单独渲染成「关闭」。 */
+        val PRESET_MINUTES: List<Int> = listOf(0, 15, 30, 60, 120)
+
+        /**
+         * 从持久化层读到的两个值构造目标。
+         *
+         * null = 键缺失（首次运行、旧备份），回落 schema 默认值；负数 = 脏数据，按 0 处理。
+         * 之所以在这里也兜一次，是因为统计页读设置失败时不能把整页打成 Failed——目标卡只是
+         * 页面的一块附加信息，缺它时应该退回默认目标而不是让统计消失。
+         */
+        fun fromStored(dailyGoalMinutes: Int?, weeklyGoalMinutes: Int?): ReadingGoals =
+            ReadingGoals(
+                dailyGoalMinutes = (dailyGoalMinutes ?: DEFAULT_DAILY_GOAL_MINUTES).coerceAtLeast(0),
+                weeklyGoalMinutes = (weeklyGoalMinutes ?: DEFAULT_WEEKLY_GOAL_MINUTES).coerceAtLeast(0),
+            )
+    }
+}
+
+/** 单个目标的明确状态；UI 只按状态渲染，不再自己判断「0 算不算达标」。 */
+enum class GoalProgressState {
+    /** 目标为 0：卡片不渲染这一行，也不显示 0%。 */
+    Disabled,
+
+    /** 目标开启，但统计窗口为空（例如周窗口没有 7 天数据）：不能把「没数据」读成「0 分钟」。 */
+    Unavailable,
+
+    /** 目标开启，窗口可用，但读数为 0。 */
+    NotStarted,
+
+    /** 0 < 读数 < 目标。 */
+    InProgress,
+
+    /** 读数恰好等于目标。 */
+    Achieved,
+
+    /** 读数超过目标；[GoalProgress.fraction] 封顶 1，但 [GoalProgress.readMinutes] 保留实际值。 */
+    Exceeded,
+}
+
+/**
+ * 一个目标的纯计算结果。
+ *
+ * - [fraction] 只给进度条用，范围 0f..1f，超额封顶 1f；
+ * - [percent] 给文案用，四舍五入后同样封顶 100；实际分钟数看 [readMinutes]，不因封顶被改写；
+ * - [readMinutes] 向下取整到分钟，与界面「12/30 分钟」的分子同一口径；
+ * - [windowAvailable] = false 时 [state] 是 [GoalProgressState.Unavailable]，避免把缺窗口误读成 0。
+ */
+data class GoalProgress(
+    val goalMinutes: Int,
+    val readMinutes: Long,
+    val fraction: Float,
+    val percent: Int,
+    val state: GoalProgressState,
+    val windowAvailable: Boolean = true,
+) {
+    val enabled: Boolean get() = goalMinutes > 0
+
+    /** 窗口是否可用于展示进度；目标关闭时行本身不渲染，这里仍返回 true。 */
+    val available: Boolean get() = windowAvailable && state != GoalProgressState.Unavailable
+
+    companion object {
+        const val MILLIS_PER_MINUTE: Long = 60_000L
+
+        /** 周目标只看调用方窗口的最后 7 个自然日（旧 → 新）；超出部分不累加。 */
+        private const val WEEK_DAY_COUNT: Int = 7
+
+        /** 单个时长（今天）的目标进度。 */
+        fun forMillis(goalMinutes: Int, readMillis: Long): GoalProgress {
+            val goal = goalMinutes.coerceAtLeast(0)
+            val read = readMillis.coerceAtLeast(0L) / MILLIS_PER_MINUTE
+            if (goal == 0) {
+                return GoalProgress(
+                    goalMinutes = 0,
+                    readMinutes = read,
+                    fraction = 0f,
+                    percent = 0,
+                    state = GoalProgressState.Disabled,
+                )
+            }
+            val ratio = read.toDouble() / goal.toDouble()
+            val state = when {
+                read == 0L -> GoalProgressState.NotStarted
+                read < goal.toLong() -> GoalProgressState.InProgress
+                read == goal.toLong() -> GoalProgressState.Achieved
+                else -> GoalProgressState.Exceeded
+            }
+            return GoalProgress(
+                goalMinutes = goal,
+                readMinutes = read,
+                fraction = ratio.coerceIn(0.0, 1.0).toFloat(),
+                percent = (ratio * 100.0).roundToInt().coerceIn(0, 100),
+                state = state,
+            )
+        }
+
+        /** 最近 7 天窗口的目标进度；空窗口返回 [GoalProgressState.Unavailable]。 */
+        fun forDays(goalMinutes: Int, days: List<ReadingDay>): GoalProgress {
+            val goal = goalMinutes.coerceAtLeast(0)
+            val window = if (days.size > WEEK_DAY_COUNT) days.takeLast(WEEK_DAY_COUNT) else days
+            val totalMillis = window.fold(0L) { sum, day -> sum + day.millis.coerceAtLeast(0L) }
+            if (goal == 0) return forMillis(0, totalMillis)
+            if (window.isEmpty()) {
+                return GoalProgress(
+                    goalMinutes = goal,
+                    readMinutes = 0L,
+                    fraction = 0f,
+                    percent = 0,
+                    state = GoalProgressState.Unavailable,
+                    windowAvailable = false,
+                )
+            }
+            return forMillis(goal, totalMillis)
+        }
+    }
+}
+
+/**
+ * 统计页目标卡的两个行：今日与最近 7 天。
+ *
+ * [visible] 只在至少一个目标开启时为 true；某个目标为 0 时只有那一行隐藏，
+ * 另一个目标仍然可见——「0 关闭」是逐项开关，不是整卡开关。
+ */
+data class ReadingGoalProgress(
+    val today: GoalProgress,
+    val week: GoalProgress,
+) {
+    val visible: Boolean get() = today.enabled || week.enabled
+
+    companion object {
+        fun from(stats: ReadingStats, goals: ReadingGoals): ReadingGoalProgress =
+            ReadingGoalProgress(
+                today = GoalProgress.forMillis(goals.dailyGoalMinutes, stats.todayMillis),
+                week = GoalProgress.forDays(goals.weeklyGoalMinutes, stats.days),
+            )
+    }
+}
 
 /**
  * 纯聚合：不碰 Android、不碰数据库，输入 [ReadingSessionRow] 列表即可，JVM 单测直接调用。

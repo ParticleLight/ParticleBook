@@ -69,6 +69,8 @@ data class ProgressRow(
     val percent: Double? = null,
     val updatedAt: Long = 0,
     val finishedAt: Long? = null,
+    /** EPUB 全书比例 0..1；TEXT/PDF 为 null。章节内恢复仍用 page/locator。 */
+    val bookFraction: Double? = null,
 )
 
 data class AnnotationRow(
@@ -175,6 +177,11 @@ data class LegacyBook(
     val fileSize: Long,
     val addedAtRaw: String?,
     val tags: List<String>,
+    /**
+     * 旧 books.json 里已落盘的显式身份；缺失/脏字段为 null，由 Migration 在新建行时按
+     * tag-only 规则派生一次。未知前缀是不透明身份，不能在迁移层改写。
+     */
+    val stableKey: String? = null,
 )
 
 data class LegacyProgress(

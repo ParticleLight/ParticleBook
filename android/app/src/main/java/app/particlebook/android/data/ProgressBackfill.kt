@@ -59,12 +59,25 @@ object ProgressBackfill {
                     finishedAt = existing?.finishedAt,
                 )
             }
-            if (candidate == existing) {
+            // 旧 prefs 没有全书比例；只有同一现存位置才继承新字段，避免把别的页/书的
+            // 比例带到重建立上。同一位置但旧值非法时显式归 null，不传播坏值。
+            val samePosition = existing != null && format == "epub" &&
+                existing.page == candidate.page &&
+                existing.totalPages == candidate.totalPages &&
+                (existing.locatorJson == candidate.locatorJson ||
+                    isGeneratedLegacy(existing, format, page, total))
+            val knownFraction = existing?.bookFraction?.takeIf { it.isFinite() && it in 0.0..1.0 }
+            val candidateWithFraction = if (samePosition) {
+                candidate.copy(bookFraction = knownFraction)
+            } else {
+                candidate
+            }
+            if (candidateWithFraction == existing) {
                 conflicts += 1
                 continue
             }
-            merged[item.bookId] = candidate
-            toSave[item.bookId] = candidate
+            merged[item.bookId] = candidateWithFraction
+            toSave[item.bookId] = candidateWithFraction
         }
         return ProgressBackfillResult(merged, toSave.values.toList(), conflicts, missingBooks)
     }

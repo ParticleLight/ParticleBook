@@ -21,7 +21,11 @@ object LibraryRuntime {
     private val lock = Any()
 
     @Volatile
-    private var annotationStore: AnnotationStore? = null
+    private var annotationStore: SqliteAnnotationStore? = null
+
+    // Published by the committed JSON catalog only; publishing never opens SQLite or takes the writer lock.
+    @Volatile
+    private var annotationCatalog: List<BookRow> = emptyList()
 
     @Volatile
     private var prewarmStarted = false
@@ -71,18 +75,46 @@ object LibraryRuntime {
     }
 
     /** 打开/复用 SQLite 并返回标注存储；可由任意线程调用（内部串行）。 */
-    fun ensure(context: Context): AnnotationStore = annotationStore ?: synchronized(lock) {
-        annotationStore ?: SqliteAnnotationStore(
-            LibraryDatabaseProvider.initialize(context.applicationContext),
-        ).also { annotationStore = it }
+    fun ensure(context: Context): AnnotationStore = ensureAnnotationStore(context)
+
+    private fun ensureAnnotationStore(context: Context): SqliteAnnotationStore =
+        annotationStore ?: synchronized(lock) {
+            annotationStore ?: SqliteAnnotationStore(
+                LibraryDatabaseProvider.initialize(context.applicationContext),
+                activeBooks = { annotationCatalog },
+            ).also { annotationStore = it }
+        }
+
+    /**
+     * Pure in-memory publication from LibraryStore.onCommitted; safe before prewarm finishes.
+     *
+     * 只发布“当前” committed 快照：close() 之后再用关闭前的快照发布，等于把旧会话的书架映射又装回去（F6）。
+     */
+    fun publishAnnotationCatalog(rows: List<BookRow>) {
+        annotationCatalog = rows.toList()
     }
+
+    /** Committed removals share the exact reader-store monitor, including before first annotation use. */
+    fun retireBookAnnotations(context: Context, removed: List<BookRow>, remaining: List<BookRow>): Int =
+        ensureAnnotationStore(context.applicationContext).retireBooks(removed, remaining)
 
     /** 给 Compose 的稳定句柄；方法调用时才解析单例。 */
     fun lazyAnnotationStore(context: Context): AnnotationStore =
         LazyAnnotationStore(context.applicationContext)
 
     /** 已初始化时返回单例，未初始化返回 null；供只读诊断使用。 */
-    fun annotationStoreOrNull(): AnnotationStore? = annotationStore
+    fun annotationStoreOrNull(): SqliteAnnotationStore? = annotationStore
+
+    /**
+     * 物理删行后的标注缓存兜底失效：把 store 里已缓存的 stableKey → canonical 映射按 value 清掉。
+     *
+     * **未初始化时 no-op**：只读 [annotationStore] 这个引用，不打开 DB、不创建 store、不碰
+     * retired/pending；因此冷启动早期调用它不会把 SQLite 提前拉起来。空集同样直接返回。
+     */
+    fun invalidateCanonicalIds(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        annotationStoreOrNull()?.invalidateCanonicalIds(ids)
+    }
 
     fun repository(context: Context): LibraryRepository =
         LibraryDatabaseProvider.initialize(context.applicationContext)
@@ -94,9 +126,33 @@ object LibraryRuntime {
     fun searchIndexStore(context: Context): SearchIndexStore =
         LibraryDatabaseProvider.searchIndexStore(context.applicationContext)
 
+    /**
+     * 关闭单例并丢弃本对象持有的引用；可安全重复调用（幂等，不抛）。
+     *
+     * - [annotationStore] 置空：SqliteAnnotationStore 持有的 repository/DAO 引用、retired/pending/canonicalCache
+     *   随对象一起变成垃圾，下一次 [ensure] 用重新打开的连接重建；
+     * - [annotationCatalog] 置空：关闭后重建的 store 绝不能拿上一次会话（连接已关，甚至是另一个库）的书架
+     *   快照去解析 stableKey → canonical id，否则标注会写到错书或被静默丢弃（F6）；
+     * - [prewarmStarted]/[catalogReady] 复位，下次 [prewarm] / [ensureCatalogReady] 走完整初始化。
+     *
+     * 只释放本对象持有的引用：SQLite 连接由 [LibraryDatabaseProvider.close] 关闭，其它仍持有 repository 的
+     * 调用方（LibraryStore/ProgressCatalog/索引器）必须自己重建，不能继续复用旧仓库。已在跑的 prewarm
+     * 线程不会被取消；它最多把库重新打开，不会发布 catalog，所以旧书架快照不会复活。
+     *
+     * 当前调用面（2026-11 核查）：生产代码没有 close() 调用方，只有测试（LibraryRuntimeLifecycleTest）与
+     * 未来「退出登录 / 切换书架根目录」这类生命周期才会调；进程从不关闭本对象。因此本方法清空发布态
+     * 属于测试与未来生命周期的防护，而不是当前进程会走到的路径。
+     *
+     * 与之配套的是发布侧的顺序保证：唯一发布者 [publishAnnotationCatalog] 由 LibraryStore 的 onCommitted
+     * 驱动，而 LibraryIndexStore.dispatchCommitted 会丢弃「已被更新提交覆盖」的旧版本回调（版本号比较），
+     * 所以即便回调晚到，写进来的也是当时最新的 committed 书架，而不是更旧的一份快照。若将来真的引入
+     * close() 调用方（同进程可能出现两个书架根目录），就必须再加 generation 守卫让关闭前后的发布分代，
+     * 否则「close 之后晚到的发布」会把上一个会话的映射装回来（F6 的残留窗口）。
+     */
     fun close() {
         synchronized(lock) {
             annotationStore = null
+            annotationCatalog = emptyList()
             prewarmStarted = false
             catalogReady = false
         }

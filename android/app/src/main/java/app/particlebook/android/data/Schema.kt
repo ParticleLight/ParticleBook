@@ -1,7 +1,9 @@
 package app.particlebook.android.data
 
 /**
- * schema v1（framework SQLite，minSdk 26 即可用）。
+ * schema v2（framework SQLite，minSdk 26 即可用）。
+ *
+ * v2 只增量新增 progress.book_fraction；1→2 由 LibraryDatabase 做非破坏性 ALTER。
  *
  * 设计约束：
  * - 数字 id 是外部持久引用（旧 books.json id / SharedPreferences 键 / 下载历史），迁移时原样保留；
@@ -12,8 +14,11 @@ package app.particlebook.android.data
  */
 object LibrarySchema {
     const val DATABASE_NAME = "particlebook.db"
-    const val VERSION = 1
+    const val VERSION = 2
     const val BUSY_TIMEOUT_MS = 5000
+
+    /** schema 1→2 的独立审计键；不能写 migration_state（那里只有旧 JSON 迁移 row1）。 */
+    const val UPGRADE_V2_AUDIT_KEY = "schema.upgrade.v2"
 
     val pragmaStatements = listOf(
         "PRAGMA foreign_keys = ON",
@@ -103,7 +108,8 @@ object LibrarySchema {
             total_pages INTEGER,
             percent REAL,
             updated_at INTEGER NOT NULL DEFAULT 0,
-            finished_at INTEGER
+            finished_at INTEGER,
+            book_fraction REAL
         )
     """
 

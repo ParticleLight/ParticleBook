@@ -5,7 +5,7 @@ import android.database.sqlite.SQLiteDatabase
 import java.util.Locale
 
 /**
- * books.json / prefs / 下载历史 → schema v1 的迁移计划。
+ * books.json / prefs / 下载历史 → 当前 schema（v2）的迁移计划。
  *
  * P0 只做「可验证骨架」：
  * - [buildPlan] 是纯函数，1000 本模拟数据可以在 JVM 单测里完整跑；
@@ -80,7 +80,10 @@ class LibraryMigrator(
             stats.inputBooks++
             val requestedId = legacy.id
             val proposedId = if (requestedId > 0) requestedId else nextSyntheticId++
-            val stableKey = StableKey.stableKeyFor(proposedId, legacy.tags, StableKey.contentHashFromTags(legacy.tags))
+            // 显式持久身份优先；旧 JSON 缺字段时只按 Bridge 的 tag-only 规则派生一次，不能把
+            // fp 反推成创建身份 sha（那会让 Migration 与 Bridge 对同一组 tags 产生两个 key）。
+            val stableKey = StableKey.readPersistedIdentity(legacy.stableKey)
+                ?: StableKey.stableKeyFor(proposedId, legacy.tags)
             val existing = byStableKey[stableKey]
             if (existing != null) {
                 stats.duplicateBooks++
@@ -457,6 +460,11 @@ class SqliteMigrationSink(private val db: SQLiteDatabase) : MigrationSink {
         values.put("percent", row.percent)
         values.put("updated_at", row.updatedAt)
         values.put("finished_at", row.finishedAt)
+        if (row.bookFraction == null) {
+            values.putNull("book_fraction")
+        } else {
+            values.put("book_fraction", row.bookFraction)
+        }
         db.insertWithOnConflict(LibrarySchema.TABLE_PROGRESS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 

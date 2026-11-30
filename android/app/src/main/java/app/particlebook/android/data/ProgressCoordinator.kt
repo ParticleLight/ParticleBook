@@ -69,17 +69,31 @@ class ProgressCoordinator(
 
     fun enqueue(snapshot: ProgressSnapshot): Boolean = synchronized(lock) {
         val id = databaseId(snapshot.bookId) ?: return@synchronized false
-        put(snapshot.copy(bookId = id))
+        put(snapshot.copy(
+            bookId = id,
+            bookFraction = acceptedBookFraction(snapshot.locator(), snapshot.bookFraction),
+        ))
     }
 
-    fun enqueueLocation(bookId: Long, locator: ReaderLocator, page: Int, total: Int): Boolean = synchronized(lock) {
+    fun enqueueLocation(
+        bookId: Long,
+        locator: ReaderLocator,
+        page: Int,
+        total: Int,
+        bookFraction: Double? = null,
+    ): Boolean = synchronized(lock) {
         if (total <= 0) return@synchronized false
         val id = databaseId(bookId) ?: return@synchronized false
         val index = page.coerceIn(0, total - 1)
         val encoded = locator.encode()
+        val fraction = acceptedBookFraction(locator, bookFraction)
         val previous = rows[id]
-        // Back/onStop can report the same position that the reader already queued.
-        if (previous?.locatorJson == encoded && previous.page == index && previous.totalPages == total) {
+        // Back/onStop can report the same position that the reader already queued. The
+        // fraction is part of identity: the first whole-book update on the same page
+        // must not be dropped just because locator/page/total did not change.
+        if (previous?.locatorJson == encoded && previous.page == index &&
+            previous.totalPages == total && previous.bookFraction == fraction
+        ) {
             return@synchronized true
         }
         put(ProgressSnapshot(
@@ -90,6 +104,7 @@ class ProgressCoordinator(
             percent = index.toDouble() / total,
             updatedAt = System.currentTimeMillis(),
             finishedAt = previous?.finishedAt,
+            bookFraction = fraction,
         ))
     }
 
@@ -256,3 +271,7 @@ class ProgressCoordinator(
         false
     }
 }
+
+/** Only a valid EPUB location may carry a finite 0..1 whole-book fraction. */
+private fun acceptedBookFraction(locator: ReaderLocator?, fraction: Double?): Double? =
+    fraction?.takeIf { locator is ReaderLocator.Epub && it.isFinite() && it in 0.0..1.0 }

@@ -1,5 +1,6 @@
 package app.particlebook.android.data
 
+import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
@@ -10,7 +11,8 @@ import android.database.sqlite.SQLiteOpenHelper
  * - WAL：构造时 setWriteAheadLoggingEnabled(true)，不再手写 journal_mode（避免和 framework 打架）；
  * - foreign_keys：onConfigure 中开启，必须在任何事务/语句之前；
  * - busy_timeout：5s，降低下载完成、索引写入与 UI 读取并发时的 SQLITE_BUSY；
- * - onCreate 只跑 [LibrarySchema.allStatements]，升级路径保留空位，P0 不做破坏性重建。
+ * - onCreate 只跑 [LibrarySchema.allStatements]；v1→v2 只做非破坏性 ADD COLUMN，
+ *   并在 settings 写独立审计，不触碰 migration_state 的旧 JSON 迁移态。
  */
 class LibraryDatabase(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
@@ -35,10 +37,30 @@ class LibraryDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion < LibrarySchema.VERSION) {
-            // v1 是首版；后续升级必须在 migration_state 中落审计记录，不能直接 DROP 用户数据。
-            throw IllegalStateException("未实现的数据库升级: " + oldVersion + " -> " + newVersion)
+        if (oldVersion == 1 && newVersion == 2) {
+            // 只增量加列；不 DROP/重建 progress，也不猜测旧数据比例。
+            db.execSQL("ALTER TABLE " + LibrarySchema.TABLE_PROGRESS + " ADD COLUMN book_fraction REAL")
+            recordUpgradeV2Audit(db, oldVersion, newVersion)
+            return
         }
+        throw IllegalStateException("未实现的数据库升级: " + oldVersion + " -> " + newVersion)
+    }
+
+    private fun recordUpgradeV2Audit(db: SQLiteDatabase, from: Int, to: Int) {
+        val now = System.currentTimeMillis()
+        val value = "{\"from\":" + from + ",\"to\":" + to +
+            ",\"action\":\"add progress.book_fraction\",\"at\":" + now + "}"
+        val values = ContentValues().apply {
+            put("key", LibrarySchema.UPGRADE_V2_AUDIT_KEY)
+            put("value", value)
+            put("updated_at", now)
+        }
+        check(db.insertWithOnConflict(
+            LibrarySchema.TABLE_SETTINGS,
+            null,
+            values,
+            SQLiteDatabase.CONFLICT_REPLACE,
+        ) >= 0) { "schema upgrade audit write failed" }
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {

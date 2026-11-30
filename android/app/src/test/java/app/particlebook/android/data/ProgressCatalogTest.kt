@@ -21,12 +21,78 @@ class ProgressCatalogTest {
     private val original = BookRow(id = 42, stableKey = "hash:shared", format = "pdf")
     private val other = BookRow(id = 2, stableKey = "hash:other", format = "pdf")
     private val alias = original.copy(id = 43)
+    private val epubOriginal = original.copy(format = "epub")
+    private val epubBook = original.copy(id = 70, format = "epub")
+    private val epubAlias = alias.copy(format = "epub")
 
     private fun repository() = TestLibraryRepository().apply {
         saveBook(original.copy(id = 70))
         saveBook(other)
         saveProgress(ProgressRow(70, ReaderLocator.Pdf(9).encode(), 9, 10, updatedAt = 50))
         markProgressBackfillComplete()
+    }
+
+    private fun epubRepository() = TestLibraryRepository().apply {
+        saveBook(epubBook)
+        saveProgress(ProgressRow(
+            bookId = 70,
+            locatorJson = ReaderLocator.Epub("chapter.xhtml", blockIndex = 0).encode(),
+            page = 3,
+            totalPages = 10,
+            bookFraction = 0.25,
+        ))
+        markProgressBackfillComplete()
+    }
+
+    @Test(timeout = 5_000)
+    fun epubFractionSurvivesAliasFlushAndColdHydration() = runBlocking {
+        val repo = epubRepository()
+        val writer = Job()
+        try {
+            val catalog = ProgressCatalog(CoroutineScope(coroutineContext + writer), Dispatchers.Unconfined)
+            catalog.initialize({ repo }, { listOf(epubOriginal, epubAlias) }, { emptyMap() })
+            assertEquals(0.25, catalog.snapshots.value[42]?.bookFraction!!, 0.0)
+            assertEquals(0.25, catalog.snapshots.value[43]?.bookFraction!!, 0.0)
+            catalog.enqueue(
+                43,
+                ReaderLocator.Epub("chapter.xhtml", blockIndex = 0),
+                3,
+                10,
+                0.5,
+            )
+            assertTrue(catalog.flush())
+            assertEquals(0.5, repo.progress(70)?.bookFraction!!, 0.0)
+        } finally {
+            writer.cancel()
+        }
+
+        val coldWriter = Job()
+        try {
+            val cold = ProgressCatalog(CoroutineScope(coroutineContext + coldWriter), Dispatchers.Unconfined)
+            cold.initialize({ repo }, { listOf(epubAlias) }, { emptyMap() })
+            assertEquals(0.5, cold.snapshots.value[43]?.bookFraction!!, 0.0)
+            assertTrue(cold.flush())
+        } finally {
+            coldWriter.cancel()
+        }
+    }
+
+    @Test(timeout = 5_000)
+    fun clearOfOneAliasKeepsRemainingAliasFraction() = runBlocking {
+        val repo = epubRepository()
+        val writer = Job()
+        try {
+            val catalog = ProgressCatalog(CoroutineScope(coroutineContext + writer), Dispatchers.Unconfined)
+            catalog.initialize({ repo }, { listOf(epubOriginal, epubAlias) }, { emptyMap() })
+            assertEquals(0.25, catalog.snapshots.value[42]?.bookFraction!!, 0.0)
+            catalog.clear(listOf(epubOriginal), { repo }, { listOf(epubAlias) })
+            assertNull(catalog.snapshots.value[42])
+            assertEquals(0.25, catalog.snapshots.value[43]?.bookFraction!!, 0.0)
+            assertEquals(0.25, repo.progress(70)?.bookFraction!!, 0.0)
+            assertTrue(catalog.flush())
+        } finally {
+            writer.cancel()
+        }
     }
 
     @Test(timeout = 5_000)
