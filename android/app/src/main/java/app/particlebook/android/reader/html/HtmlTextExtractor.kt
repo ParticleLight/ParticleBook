@@ -2,8 +2,13 @@ package app.particlebook.android.reader.html
 
 import app.particlebook.android.reader.text.TextImage
 import app.particlebook.android.reader.text.TextParagraph
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 /**
@@ -428,16 +433,16 @@ private const val LINE_BREAK_ELEMENT = "br"
          * 没有 baseDir 时只有绝对路径能用——相对路径无从解析，直接跳过。
          */
         private fun fileImage(raw: String, alt: String): TextImage? {
-            if (raw.isBlank()) return null
+            val path = decodeFileUrlPath(raw) ?: return null
             val base = baseDir
-            val file = File(raw)
+            val file = File(path)
             val resolved = try {
                 if (file.isAbsolute) {
                     file.canonicalFile
                 } else {
                     // 相对路径没有基准目录就无从解析：宁可没有这张图，也不要按进程工作目录瞎猜。
                     val directory = base ?: return null
-                    File(directory, raw).canonicalFile
+                    File(directory, path).canonicalFile
                 }
             } catch (ignored: IOException) {
                 return null
@@ -451,6 +456,60 @@ private const val LINE_BREAK_ELEMENT = "br"
                 if (!isInside(resolved, root)) return null
             }
             return TextImage.file(resolved.path, alt)
+        }
+
+        /**
+         * 文件图路径的 URL 规范化：先切掉 query/fragment，再做一次 UTF-8 percent decode。
+         *
+         * 只处理文件路径；data URI 和远程 URL 不经过这里。`+` 是字面量，不按表单编码转空格。
+         * 坏 `%` 序列、非法 UTF-8 和控制字符都拒绝，避免把坏路径交给文件系统。
+         */
+        private fun decodeFileUrlPath(raw: String): String? {
+            val queryStart = raw.indexOfFirst { it == '?' || it == '#' }
+            val encoded = if (queryStart >= 0) raw.substring(0, queryStart) else raw
+            if (encoded.isBlank()) return null
+
+            val bytes = ByteArrayOutputStream(encoded.length)
+            var cursor = 0
+            var literalStart = 0
+            while (cursor < encoded.length) {
+                if (encoded[cursor] != '%') {
+                    cursor++
+                    continue
+                }
+                if (cursor > literalStart) {
+                    bytes.write(encoded.substring(literalStart, cursor).toByteArray(Charsets.UTF_8))
+                }
+                if (cursor + 2 >= encoded.length) return null
+                val high = hexValue(encoded[cursor + 1])
+                val low = hexValue(encoded[cursor + 2])
+                if (high < 0 || low < 0) return null
+                bytes.write((high shl 4) or low)
+                cursor += 3
+                literalStart = cursor
+            }
+            if (literalStart < encoded.length) {
+                bytes.write(encoded.substring(literalStart).toByteArray(Charsets.UTF_8))
+            }
+
+            val decoded = try {
+                StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes.toByteArray()))
+                    .toString()
+            } catch (invalid: CharacterCodingException) {
+                return null
+            }
+            if (decoded.isBlank() || decoded.any { it.isISOControl() }) return null
+            return decoded
+        }
+
+        private fun hexValue(char: Char): Int = when (char) {
+            in '0'..'9' -> char - '0'
+            in 'a'..'f' -> char - 'a' + 10
+            in 'A'..'F' -> char - 'A' + 10
+            else -> -1
         }
 
         /** 目录逃逸检查：相等，或严格在基准目录之下（按分隔符比较，`/books2` 不算在 `/books` 里）。 */
