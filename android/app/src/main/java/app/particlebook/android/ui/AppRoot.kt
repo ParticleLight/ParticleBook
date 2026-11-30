@@ -81,6 +81,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -1461,9 +1464,26 @@ internal fun reconcileOpenBook(
  */
 private const val OpenBookSettleMillis = 1_000L
 
+/** 选中胶囊在 primaryContainer 与 primary 之间的混合比例：比容器色深一档，仍保留 onPrimaryContainer 对比。 */
+private const val NavIndicatorPrimaryMix = 0.35f
+
+/** 深色容器判定阈值：低于此亮度不再混 primary，避免抬高底色、压低文字对比度。 */
+private const val NavIndicatorDarkContainerLuminance = 0.5f
+
+/**
+ * 选中胶囊颜色：浅色容器向 primary 混一档；深色容器本身已足够深，保持原色。
+ * 抽成纯函数，便于 JVM 测试覆盖两个主题分支。
+ */
+internal fun navIndicatorColor(containerColor: Color, primaryColor: Color): Color =
+    if (containerColor.luminance() < NavIndicatorDarkContainerLuminance) {
+        containerColor
+    } else {
+        lerp(containerColor, primaryColor, NavIndicatorPrimaryMix)
+    }
+
 /**
  * 悬浮胶囊底栏（§17.2.4 / R5）：288×64dp 三等分（88dp/项），无导入圆钮、无竖分隔。
- * full 圆角、surfaceContainerHigh@92% + 1dp 白 12% 描边 + 柔和投影；选中项为 primaryContainer 药丸。
+ * full 圆角、surfaceContainerHigh@98% + 1dp outlineVariant 描边 + 柔和投影；选中项为浅色加深、深色保持容器色的药丸。
  */
 @Composable
 private fun NavCapsule(
@@ -1501,6 +1521,12 @@ private fun NavCapsule(
                 .padding(horizontal = Spacing.sm),
         ) {
             val itemWidth = maxWidth / TopLevel.entries.size.toFloat()
+            // 选中胶囊比 primaryContainer 更深一档，但仍保留容器色的蓝调与 onPrimaryContainer 对比。
+            // 深色方案的 primaryContainer 本身已经是最深的蓝，再混 primary 会抬高亮度、压低文字对比度，故保持原色。
+            val indicatorColor = navIndicatorColor(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                primaryColor = MaterialTheme.colorScheme.primary,
+            )
             // 胶囊在 RTL 下从右往左排；指示条用绝对 offset，负方向从 End 对齐往左滑。
             val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
             val visualIndex = if (rtl) TopLevel.entries.lastIndex - tabIndex else tabIndex
@@ -1516,7 +1542,7 @@ private fun NavCapsule(
                     .width(itemWidth)
                     .height(itemHeight)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primaryContainer),
+                    .background(indicatorColor),
             )
             Row(
                 modifier = Modifier.fillMaxSize(),
@@ -1535,6 +1561,9 @@ private fun NavCapsule(
                         .clip(CircleShape)
                         .selectable(
                             selected = selected,
+                            // 按下不叠系统 ripple/状态层：底栏只保留滑块位移动画。
+                            interactionSource = null,
+                            indication = null,
                             role = Role.Tab,
                             onClick = { onTabSelected(index) },
                         )
