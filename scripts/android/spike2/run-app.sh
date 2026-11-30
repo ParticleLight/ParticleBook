@@ -4,9 +4,13 @@
 # 一般由 run-render.sh / run-tiles.sh / run-baseline-p0.sh 设好默认再调用。
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-. "$HERE/env.sh"
+. "$HERE/env.sh" || { echo "[run] cannot source env.sh" >&2; exit 4; }
+pb_require_worktree || exit 4
+pb_check_lock_parents || exit 4
+[ -f "$HERE/lock.sh" ] || { echo "[run] lock.sh not found: $HERE/lock.sh" >&2; exit 4; }
+command -v "${ADB:-}" >/dev/null 2>&1 || { echo "[run] adb not found: ${ADB:-}" >&2; exit 4; }
 . "$HERE/runlib.sh"
-cd "$WT"
+cd "$WT" || { echo "[run] WT not found: $WT" >&2; exit 4; }
 
 : "${PB_APP:?run-app.sh 需要 PB_APP（由 run-*.sh 设置）}" "${PB_PKG:?}" "${PB_COMPONENT:?}"
 : "${PB_APK_DEFAULT:?}" "${PB_TAG_PREFIX:?}"

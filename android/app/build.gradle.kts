@@ -18,7 +18,14 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "2.2.1-p0"
-        testInstrumentationRunner = "app.particlebook.android.reader.epub.EpubLayoutInstrumentation"
+        // AGP uses this value to rewrite the instrumentation name in the merged test manifest.
+        testInstrumentationRunner = when {
+            providers.gradleProperty("pbFb2DoctypeTests").orNull == "true" ->
+                "app.particlebook.android.reader.fb2.Fb2DoctypeInstrumentation"
+            providers.gradleProperty("pbAnnotationRemovalTests").orNull == "true" ->
+                "app.particlebook.android.data.AnnotationRemovalInstrumentation"
+            else -> "app.particlebook.android.reader.epub.EpubLayoutInstrumentation"
+        }
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 

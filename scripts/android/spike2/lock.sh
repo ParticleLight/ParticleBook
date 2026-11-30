@@ -31,6 +31,26 @@ case "$kind" in
   *) usage ;;
 esac
 [ "$#" -ge 1 ] || usage
+
+# 锁父目录缺失/不可写时，mkdir 会一直失败；必须在进入等待循环前 fail fast。
+if [ -z "$LOCK" ]; then
+  echo "[lock] 锁路径为空；拒绝进入等待" >&2
+  exit 4
+fi
+LOCK_PARENT="$(dirname -- "$LOCK")"
+if [ ! -d "$LOCK_PARENT" ]; then
+  echo "[lock] 锁父目录不存在：$LOCK_PARENT（锁：$LOCK）；拒绝进入等待，请先创建并确保可写" >&2
+  exit 4
+fi
+if [ ! -w "$LOCK_PARENT" ]; then
+  echo "[lock] 锁父目录不可写：$LOCK_PARENT（锁：$LOCK）；拒绝进入等待" >&2
+  exit 4
+fi
+if [ -e "$LOCK" ] && [ ! -d "$LOCK" ]; then
+  echo "[lock] 锁路径已存在但不是目录：$LOCK；拒绝进入等待" >&2
+  exit 4
+fi
+
 MAX_WAIT="${LOCK_MAX_WAIT:-$((TTL_MIN * 60))}"
 HOLDER="${LOCK_HOLDER:-bench}"
 
