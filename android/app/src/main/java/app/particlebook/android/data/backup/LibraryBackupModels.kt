@@ -99,4 +99,3 @@ internal class BackupProgressReporter(
         const val DEFAULT_STEP_BYTES = 512L * 1024L
     }
 }
-
