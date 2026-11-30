@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
+
 package app.particlebook.android.ui.data
 
 import android.content.Context
@@ -9,8 +11,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.particlebook.android.Assets
+import app.particlebook.android.data.StableKey
+import app.particlebook.android.reader.epub.EpubMetadata
+import app.particlebook.android.reader.epub.parser.EpubParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -22,6 +28,8 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.time.Instant
@@ -29,6 +37,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
 
@@ -69,6 +78,8 @@ class LibraryStore(
         private set
 
     private var loadedOnce = false
+    private val loadMutex = Mutex()
+    private val stagingSwept = AtomicBoolean(false)
 
     private val indexStore = LibraryIndexStore(
         dir = context.filesDir,
@@ -79,16 +90,22 @@ class LibraryStore(
     private val deletionTombstoneMutex = Mutex()
 
     init {
-        // 落盘成功后在锁内同步内存态：并发完成时不会出现「后返回的旧列表覆盖新列表」。
-        indexStore.onCommitted = { committed -> books = committed }
+        // Commit callbacks are serialized outside the index data lock; publish identities without IO.
+        indexStore.onCommitted = { committed ->
+            app.particlebook.android.data.LibraryRuntime.publishAnnotationCatalog(
+                LibraryCatalogBridge.bookRows(committed),
+            )
+            books = committed
+        }
     }
 
-    suspend fun ensureLoaded() {
-        if (loadedOnce) return
-        reload()
+    suspend fun ensureLoaded() = loadMutex.withLock {
+        if (!loadedOnce) reloadLocked()
     }
 
-    suspend fun reload() {
+    suspend fun reload() = loadMutex.withLock { reloadLocked() }
+
+    private suspend fun reloadLocked() {
         loading = true
         error = null
         val began = SystemClock.elapsedRealtime()
@@ -99,12 +116,15 @@ class LibraryStore(
                 "PBPERF|phase=library_load|ms=" + (SystemClock.elapsedRealtime() - began) +
                     "|extra=books:" + loaded.size,
             )
+            loadedOnce = true
+        } catch (cancellation: CancellationException) {
+            throw cancellation
         } catch (throwable: Throwable) {
             Log.e(TAG, "library load failed", throwable)
             error = throwable.message ?: "书架加载失败"
+            loadedOnce = true
         } finally {
             loading = false
-            loadedOnce = true
         }
     }
 
@@ -127,7 +147,7 @@ class LibraryStore(
             try {
                 // ① 同一 SAF URI 再次导入：文件还在就直接认领，不复制。
                 indexStore.findByTag(uriTag)?.let { existing ->
-                    if (isUsableImportedFile(File(existing.filePath))) {
+                    if (isUsableImportedEntry(File(existing.filePath))) {
                         Log.i(TAG, "import skipped, already in library by uri id=" + existing.id)
                         return@withContext Result.success(ImportOutcome(existing, alreadyInLibrary = true))
                     }
@@ -154,7 +174,7 @@ class LibraryStore(
                 val legacyDuplicate = if (fingerprintTag != null) {
                     indexStore.books.firstOrNull { book ->
                         book.fileSize == copied.file.length() &&
-                            isUsableImportedFile(File(book.filePath)) &&
+                            isUsableImportedEntry(File(book.filePath)) &&
                             contentFingerprintTag(File(book.filePath)) == fingerprintTag
                     }
                 } else {
@@ -173,10 +193,13 @@ class LibraryStore(
                     add(uriTag)
                     fingerprintTag?.let(::add)
                 }
+                // EPUB 的 OPF 元数据比复制文件名可靠；解析失败只回退文件名，不阻断导入。
+                val epubMetadata = readImportedEpubMetadata(copied.file)
+                coroutineContext.ensureActive()
                 val registered = indexStore.registerFile(
                     file = copied.file,
-                    title = copied.displayName.substringBeforeLast('.', copied.displayName),
-                    author = null,
+                    title = importTitleFor(epubMetadata?.title, copied.displayName),
+                    author = epubMetadata?.author?.takeIf { it.isNotBlank() },
                     tags = tags,
                 )
                 if (registered.isFailure) {
@@ -220,12 +243,149 @@ class LibraryStore(
         return result
     }
 
+    /**
+     * task-96：列出本次目录授权里可直接作为入口的 HTML 文件（只读根目录直接子项）。
+     * 返回空列表表示没有入口；provider 异常通过 Result.failure 返回，不把截断/失败伪装成空目录。
+     */
+    internal suspend fun htmlDirectoryEntries(treeUri: Uri): Result<List<HtmlTreeEntry>> =
+        withContext(Dispatchers.IO) {
+            val cancellation = HtmlTreeCancellationController()
+            val cancellationHandle = coroutineContext[Job]?.invokeOnCompletion(true, true) { cause ->
+                if (cause is CancellationException) cancellation.cancel()
+            }
+            try {
+                val source = SafHtmlTreeSource(context, treeUri, cancellation)
+                Result.success(
+                    source.children(source.rootId)
+                        .filter { !it.isDirectory && isHtmlEntryName(it.name) }
+                        .sortedBy { it.name.lowercase(Locale.US) },
+                )
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (throwable: Throwable) {
+                Log.e(TAG, "list html directory entries failed uri=" + treeUri, throwable)
+                Result.failure(throwable)
+            } finally {
+                cancellationHandle?.dispose()
+            }
+        }
+
+    /**
+     * task-96：复制整棵已授权目录为受管 HTML 包，再按包入口登记。
+     *
+     * - entryId 必须是本次 root children 里直接可见的 HTML 文件，不能凭外部 id 越权；
+     * - 复制/发布由 95 的 copyHtmlTree 完成；登记、去重和回滚在 NonCancellable 中做；
+     * - 登记成功且指向本包入口：保留整棵树；命中别人条目：只清本次 root；
+     * - 失败/取消：只在本包未被 committed 引用时清本次 root，绝不删去重命中的别人的包。
+     */
+    suspend fun importHtmlDirectory(treeUri: Uri, entryId: String): Result<ImportOutcome> =
+        withContext(Dispatchers.IO) {
+            val began = SystemClock.elapsedRealtime()
+            var bundleRef: HtmlTreeBundle? = null
+            val cancellation = HtmlTreeCancellationController()
+            val cancellationHandle = coroutineContext[Job]?.invokeOnCompletion(true, true) { cause ->
+                if (cause is CancellationException) cancellation.cancel()
+            }
+            try {
+                if (entryId.isBlank()) {
+                    return@withContext Result.failure(IllegalArgumentException("缺少 HTML 入口"))
+                }
+                val source = SafHtmlTreeSource(context, treeUri, cancellation)
+                val entry = source.children(source.rootId).firstOrNull { child ->
+                    child.documentId == entryId && !child.isDirectory && isHtmlEntryName(child.name)
+                } ?: return@withContext Result.failure(
+                    IllegalArgumentException("所选目录没有可导入的 HTML 入口"),
+                )
+                val sourceTag = htmlTreeSourceTag(treeUri.toString(), entry.documentId)
+                // 同一目录入口仍完整时直接认领；损坏的资源包继续复制并由索引修复路径。
+                indexStore.findUsableByTag(sourceTag)?.let { existing ->
+                    Log.i(TAG, "html import skipped, already in library by uri id=" + existing.id)
+                    return@withContext Result.success(ImportOutcome(existing, alreadyInLibrary = true))
+                }
+                val bundle = copyHtmlTree(
+                    source = source,
+                    entry = entry,
+                    libraryDir = libraryDir(),
+                    sourceTag = sourceTag,
+                    cancellation = cancellation,
+                )
+                bundleRef = bundle
+                // 发布成功但协程在进入 NonCancellable 登记前被取消：不能再把已取消的导入写进书架。
+                coroutineContext.ensureActive()
+                val registered = withContext(NonCancellable) {
+                    indexStore.registerFile(
+                        file = bundle.entryFile,
+                        title = entry.name.substringBeforeLast('.', entry.name),
+                        author = null,
+                        tags = listOf(bundle.metadata.sourceTag, bundle.metadata.fingerprintTag)
+                            .filter { it.isNotBlank() }
+                            .distinct(),
+                    )
+                }
+                if (registered.isFailure) {
+                    releaseUnregisteredBundle(bundle)
+                    bundleRef = null
+                    return@withContext Result.failure(
+                        registered.exceptionOrNull() ?: IllegalStateException("导入登记失败"),
+                    )
+                }
+                val book = registered.getOrThrow()
+                val deduped = pathKey(book.filePath) != pathKey(bundle.entryFile.absolutePath)
+                if (deduped) {
+                    // 命中已有书架条目：本次复制出来的整棵树是多余的，只清本次 root。
+                    deleteBundleTree(bundle)
+                }
+                bundleRef = null
+                forgetDeletedFileTombstonesBestEffort(listOf(bundle.entryFile))
+                Log.i(
+                    PERF_TAG,
+                    "PBPERF|phase=library_import_html|ms=" + (SystemClock.elapsedRealtime() - began) +
+                        "|extra=books:" + books.size + "|duplicate:" + deduped,
+                )
+                Result.success(ImportOutcome(book, alreadyInLibrary = deduped))
+            } catch (cancellation: CancellationException) {
+                bundleRef?.let { releaseUnregisteredBundle(it) }
+                throw cancellation
+            } catch (throwable: Throwable) {
+                bundleRef?.let { releaseUnregisteredBundle(it) }
+                Log.e(TAG, "import html directory failed uri=" + treeUri, throwable)
+                Result.failure(throwable)
+            } finally {
+                cancellationHandle?.dispose()
+            }
+        }
+
+    /** 失败/取消回滚：只有 committed 已引用本次入口才保留；否则只删本次包根。 */
+    private suspend fun releaseUnregisteredBundle(bundle: HtmlTreeBundle) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            val entryPath = pathKey(bundle.entryFile.absolutePath)
+            if (indexStore.books.any { pathKey(it.filePath) == entryPath }) {
+                Log.i(TAG, "keep html bundle referenced after register failure path=" + entryPath)
+                return@withContext
+            }
+            deleteBundleTree(bundle)
+        }
+    }
+
+    private fun deleteBundleTree(bundle: HtmlTreeBundle) {
+        val deleted = deleteHtmlBundleTree(bundle.root)
+        if (!deleted) {
+            Log.w(TAG, "delete html bundle tree failed path=" + bundle.root.absolutePath)
+        }
+    }
+
+    private fun isHtmlEntryName(name: String): Boolean =
+        name.isNotBlank() &&
+            !name.contains('/') &&
+            !name.contains('\\') &&
+            isHtmlFile(File(name))
+
     /** 重复导入命中已有条目后补记新的 URI/指纹 tag（best-effort，失败只记日志不影响返回）。 */
     private suspend fun mergeImportTags(book: Book, tags: List<String>) {
         if (tags.isEmpty()) return
         val file = File(book.filePath)
         // task-83：只给「文件结构确实完整」的条目补 tag，不能把新导入的识别信息挂到坏文件上。
-        if (!isUsableImportedFile(file)) return
+        if (!isUsableImportedEntry(file)) return
         indexStore.registerFile(file = file, title = book.title, author = book.author, tags = tags)
             .onFailure { Log.w(TAG, "merge import tags failed id=" + book.id, it) }
     }
@@ -325,7 +485,7 @@ class LibraryStore(
                     val existingFile = File(existing.filePath)
                     // 必须同时过「文件结构完整」与调用方完整性校验（下载长度等），缺一不可。
                     val existingUsable = existingFile.isFile &&
-                        isUsableImportedFile(existingFile) &&
+                        isUsableImportedEntry(existingFile) &&
                         (existingFileValidator == null || existingFileValidator(existingFile))
                     if (existingUsable) {
                         existing
@@ -410,6 +570,35 @@ class LibraryStore(
     }
 
     /**
+     * 详情页的「保存元数据」写路径：书名 / 作者 / 用户标签，落盘成功后才提交内存。
+     *
+     * 返回 null = 本次没有生效：未知 bookId、书名 trim 后为空，或索引写盘失败（已记日志，
+     * 内存与磁盘都保持旧值）。调用方据此保留编辑态并提示重试，不能出现「界面已改、磁盘没写」。
+     *
+     * [userTags] 是用户标签，与身份 tags 分开存：写它不会改动 stableKey，也不会影响导入去重
+     * （见 [Book.userTags]）。
+     *
+     * CatalogSync 不在本链路里：`CatalogSync.syncBooks` 目前没有生产调用方，书架仍是 books.json 单源；
+     * 这里硬接一次同步只会多一次没人观察的写。等「books.json → SQLite」的正式同步落地时，
+     * 应在这**一个**方法里补 best-effort 同步，而不是散在 UI 回调里。
+     */
+    suspend fun updateMetadata(
+        bookId: Long,
+        title: String,
+        author: String?,
+        userTags: List<String>,
+    ): Book? = withContext(Dispatchers.IO) {
+        try {
+            indexStore.updateMetadata(bookId, title, author, userTags)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (throwable: Throwable) {
+            Log.e(TAG, "update metadata failed id=" + bookId, throwable)
+            null
+        }
+    }
+
+    /**
      * 删除选中的书：串行重写索引（成功后再删 _pb_files 里的文件）。
      * 返回 [Result]：成功携带真正移除的条数；写索引失败时返回 failure，内存与磁盘都不变，
      * 由 UI 提示「删除失败，请重试」，不能无条件提示删除成功。
@@ -444,6 +633,8 @@ class LibraryStore(
                     withContext(NonCancellable) {
                         runCatching { clearRemovedProgress(removed) }
                             .onFailure { Log.w(TAG, "clear reading progress failed ids=" + removedIds, it) }
+                        runCatching { clearRemovedAnnotations(removed) }
+                            .onFailure { Log.w(TAG, "clear annotations failed ids=" + removedIds, it) }
                     }
                     if (notifyRemovalBus) {
                         // task-98 P1-2：bus 必须早于删文件/指纹哈希。下载管理器的 bookId 墓碑是在 bus
@@ -458,12 +649,7 @@ class LibraryStore(
                             }
                         }
                     }
-                    removed.forEach { book ->
-                        val file = File(book.filePath)
-                        if (file.parentFile?.name == LIBRARY_DIR_NAME) {
-                            runCatching { file.delete() }
-                        }
-                    }
+                    withContext(NonCancellable) { releaseManagedFiles(removed) }
                     rememberDeletedFileTombstones(removed)
                     if (notifyRemovalBus) {
                         // bus 已让管理器写墓碑；这里再兜一层：把 bus 前后竞态窗口里已经 adopt 成功的
@@ -475,6 +661,10 @@ class LibraryStore(
                     runCatching { BookCoverLoader.evict(context, removedIds) }
                         .onFailure { Log.w(TAG, "evict cover cache failed ids=" + removedIds, it) }
                     markDeletedSeeds(removed)
+                    // r3 D1-D3：书架条目删掉后，SQLite 的 books 行及其 FK 级联子行（进度/标注/会话/
+                    // 搜索文档）也必须消失。只删「本次 committed 身份精确解析到、且已无存活别名引用」的
+                    // db id，放在链尾是为了让 bus/reclaim 先跑完、存活集合取到最新 indexStore.books。
+                    withContext(NonCancellable) { purgeRemovedBookRows(removed) }
                 }
                 Result.success(removed.size)
             } catch (cancellation: CancellationException) {
@@ -486,11 +676,80 @@ class LibraryStore(
         }
     }
 
+    /**
+     * r3 D1-D3：清掉已删书架条目对应的 SQLite 身份行。
+     *
+     * 只认 **exact committed ids**：用 [LibraryCatalogBridge.bookRows] 把 removed 与仍存活的书都
+     * 描述成带冻结 stableKey 的 [app.particlebook.android.data.BookRow]，交给
+     * [app.particlebook.android.data.CatalogSync.resolveBookIds]（只按 stable_key 精确匹配、缺行不猜、
+     * 不插入），得到 uiId → dbId 后交给 [selectRemovedDatabaseIds] 做减法。
+     * 绝不按 filePath / legacyId / contentHash 反推身份 —— 旧行可能已被 repoint 改写 tags，
+     * 任何猜测都会把另一本活着的书删掉（见 docs/memory/archive/2026-11.md:594、:604）。
+     *
+     * 为什么放在清理链的末尾：bus 与 [reclaimAdoptedDuringRemoval] 可能改变存活集合（把竞态窗口里
+     * 新 adopt 的条目回收掉、或让别名先落库），所以存活集合必须取**此刻最新**的 indexStore.books；
+     * 同一个 db 行只要仍被任何存活 UI id 的 stableKey 引用就整行保留（别名保护）。
+     *
+     * 这不是身份 rekey/backfill：不改 stable_key、不合并双行、不动 books.json，只是把本次删除
+     * 已经提交到书架的条目在 SQLite 侧对应行删干净。
+     *
+     * 两个调用点共用同一条清理规则，不另写 SQL：
+     * - [removeBooksInternal] 的清理链末尾（正常删除与 [removeBooksSilently] 都走这里）；
+     * - [reclaimAdoptedDuringRemoval] 的 per-book 收尾（删书竞态窗口里被静默回收的新 adopt 条目）。
+     * 两处都是在索引提交之后调用，存活集合取当时的 indexStore.books，因此同 stableKey 的存活别名
+     * 始终受保护。级联由 Schema 的 FK 完成
+     * （book_tags/progress/annotations/reading_sessions/search_documents ON DELETE CASCADE，
+     * downloads.book_id ON DELETE SET NULL），deleteBook 另在同一事务里清 index_state。
+     *
+     * 失败语义：单本失败只记日志并继续（索引删除已经提交，不能因此把整个删除报成失败）；
+     * 解析阶段失败同样只记日志，宁可残留也不误删。
+     */
+    private fun purgeRemovedBookRows(removed: List<Book>) {
+        if (removed.isEmpty()) return
+        val removedIds = removed.map { it.id }
+        runCatching {
+            val repository = app.particlebook.android.data.LibraryRuntime.repository(context)
+            val surviving = indexStore.books
+            val resolved = app.particlebook.android.data.CatalogSync.resolveBookIds(
+                repository,
+                LibraryCatalogBridge.bookRows(removed) + LibraryCatalogBridge.bookRows(surviving),
+            )
+            val targets = selectRemovedDatabaseIds(
+                removedIds = removedIds,
+                remainingIds = surviving.map { it.id },
+                uiToDatabaseId = resolved,
+            )
+            if (targets.isEmpty()) return@runCatching
+            targets.forEach { databaseId ->
+                // 成功/false/抛异常都要兜底失效标注缓存：
+                // - retireBooks 可能在解析 canonical 读库时失败，没来得及清缓存，而这里照样物理删行；
+                // - 删除提交前可能有在途 add 又从仓库把同一个 canonical id 填回缓存。
+                // 失效只会让下一次解析多查一次 books()，不会误删标注；deleteBook 抛错时行可能还在，
+                // 失效同样无害，所以放进 finally。
+                try {
+                    val deleted = repository.deleteBook(databaseId)
+                    // false = 该行本来就不在（更早的删除/迁移已清），不是失败。
+                    if (!deleted) Log.d(TAG, "purge book row skipped, already absent dbId=" + databaseId)
+                } catch (error: Exception) {
+                    Log.w(TAG, "purge book row failed dbId=" + databaseId, error)
+                } finally {
+                    runCatching {
+                        app.particlebook.android.data.LibraryRuntime.invalidateCanonicalIds(setOf(databaseId))
+                    }.onFailure {
+                        Log.w(TAG, "invalidate annotation canonical cache failed dbId=" + databaseId, it)
+                    }
+                }
+            }
+        }.onFailure {
+            Log.w(TAG, "purge removed book rows failed ids=" + removedIds, it)
+        }
+    }
+
     /** task-81：删书成功后给默认下载目录里仍存在的源文件记指纹墓碑（best-effort）。 */
     private suspend fun rememberDeletedFileTombstones(removed: List<Book>) {
         if (removed.isEmpty()) return
         val files = removed.map { File(it.filePath) }
-            .filter { it.isFile && it.parentFile?.name != LIBRARY_DIR_NAME }
+            .filter { it.isFile && !isInsideManagedLibrary(it) }
         if (files.isEmpty()) return
         deletionTombstoneMutex.withLock {
             runCatching { addDeletedFileTombstones(context.filesDir, files) }
@@ -519,23 +778,71 @@ class LibraryStore(
         withContext(NonCancellable) {
             runCatching { clearRemovedProgress(reclaimed) }
                 .onFailure { Log.w(TAG, "clear reclaimed reading progress failed ids=" + reclaimedIds, it) }
+            runCatching { clearRemovedAnnotations(reclaimed) }
+                .onFailure { Log.w(TAG, "clear reclaimed annotations failed ids=" + reclaimedIds, it) }
         }
-        reclaimed.forEach { book ->
-            val file = File(book.filePath)
-            if (file.parentFile?.name == LIBRARY_DIR_NAME) {
-                runCatching { file.delete() }
-            }
-        }
+        withContext(NonCancellable) { releaseManagedFiles(reclaimed) }
         rememberDeletedFileTombstones(reclaimed)
         runCatching { BookCoverLoader.evict(context, reclaimedIds) }
             .onFailure { Log.w(TAG, "evict reclaimed cover cache failed ids=" + reclaimedIds, it) }
         markDeletedSeeds(reclaimed)
+        // 与主删除路径同一个 purge：reclaim 掉的条目也已经离开书架，SQLite 行不能留。
+        // 存活别名保护同样生效——若 indexStore.books 里仍有同 stableKey 的条目，
+        // selectRemovedDatabaseIds 会把对应 db id 减掉，绝不误删活着的行。
+        withContext(NonCancellable) { purgeRemovedBookRows(reclaimed) }
         Log.i(TAG, "reclaimed books adopted during removal count=" + reclaimed.size)
+    }
+
+    /**
+     * task-96：删书/静默回收后的受管文件释放。
+     *
+     * releaseRemovedFiles 在索引同一把 mutex 内传入 latest committed remaining；期间不会穿插
+     * registerFile 的提交，registerFile 自己也会在锁内重查 file.isFile。因此：
+     * - remaining 还有同 path alias 或同包内引用 -> 保留，绝不因删一条别名而删共享树；
+     * - 只有最后引用消失才删顶层 flat 文件或整棵 html-bundle；
+     * - 清单不完整的未知目录保留，不递归猜。
+     * 目录删除仍在原有位置（clearProgress/annotations → bus → files），不提前到 bus 之前。
+     */
+    private suspend fun releaseManagedFiles(removed: List<Book>) {
+        if (removed.isEmpty()) return
+        val managed = ManagedHtmlBundle(libraryDir())
+        indexStore.releaseRemovedFiles(removed) { removedBooks, remaining ->
+            val plan = managed.release(removedBooks, remaining)
+            executeReleasePlan(plan)
+        }
+    }
+
+    /** release 回调只做纯文件删除/日志；禁止再进入索引、SQL 或 Main。 */
+    private fun executeReleasePlan(plan: HtmlBundleReleasePlan) {
+        if (plan.isEmpty) return
+        plan.deleteTrees.forEach { tree ->
+            val deleted = deleteHtmlBundleTree(tree)
+            if (!deleted) Log.w(TAG, "delete html bundle tree failed path=" + tree.absolutePath)
+        }
+        plan.deleteFiles.forEach { file ->
+            val deleted = runCatching { file.delete() }.getOrDefault(false)
+            if (!deleted && file.exists()) Log.w(TAG, "delete managed file failed path=" + file.absolutePath)
+        }
+        if (plan.keepIncomplete.isNotEmpty()) {
+            Log.w(
+                TAG,
+                "keep incomplete html bundle dirs=" + plan.keepIncomplete.joinToString(",") { it.absolutePath },
+            )
+        }
     }
 
     /** Pass committed stable identity and all remaining aliases, including before progress initializes. */
     private suspend fun clearRemovedProgress(removed: List<Book>) {
         ReadingProgress.clear(context, removed) { indexStore.books }
+    }
+
+    /** Retire only committed shelf identities; live aliases protect their shared SQLite annotations. */
+    private fun clearRemovedAnnotations(removed: List<Book>) {
+        app.particlebook.android.data.LibraryRuntime.retireBookAnnotations(
+            context,
+            removed = LibraryCatalogBridge.bookRows(removed),
+            remaining = LibraryCatalogBridge.bookRows(indexStore.books),
+        )
     }
 
     /** P3-5：删掉内置样书时记下文件名，之后启动不再复制、fixtures 也不再合并回书架。 */
@@ -553,8 +860,16 @@ class LibraryStore(
 
     private fun libraryDir(): File = File(context.filesDir, LIBRARY_DIR_NAME).apply { mkdirs() }
 
+    /** 包内文件（含入口/资源）不是默认下载目录的源文件，不能写 zlib 删除墓碑。 */
+    private fun isInsideManagedLibrary(file: File): Boolean =
+        pathKey(file.absolutePath).startsWith(pathKey(libraryDir().absolutePath) + File.separator)
+
     private suspend fun loadFromDisk(): List<Book> {
         val dir = libraryDir()
+        if (stagingSwept.compareAndSet(false, true)) {
+            runCatching { HtmlBundleStaging.sweepStaleHtmlStaging(dir) }
+                .onFailure { Log.w(TAG, "sweep html staging failed", it) }
+        }
         Assets.seed(context, dir)
         val deletedSeeds = Assets.deletedSeedNames(context)
         val fixtures = filterDeletedSeedBooks(
@@ -644,14 +959,20 @@ class LibraryStore(
     ): List<LibraryFileCandidate> {
         val dir = libraryDir()
         val knownPaths = loaded.mapTo(HashSet(loaded.size)) { pathKey(it.filePath) }
-        return dir.listFiles().orEmpty()
+        val flat = dir.listFiles().orEmpty()
             .filter { file ->
                 file.name !in deletedSeeds &&
                     isRecoverableOrphanLibraryFile(file) &&
                     pathKey(file.absolutePath) !in knownPaths
             }
-            .sortedBy { it.name }
             .map { LibraryFileCandidate(file = it, tags = listOf(RECOVERED_TAG)) }
+        val bundles = htmlBundleRecoveryCandidates(dir, knownPaths, deletedSeeds)
+        val byPath = LinkedHashMap<String, LibraryFileCandidate>(flat.size + bundles.size)
+        (flat + bundles).forEach { candidate ->
+            val key = pathKey(candidate.file.absolutePath)
+            if (key !in byPath) byPath[key] = candidate
+        }
+        return byPath.values.sortedBy { it.file.name }
     }
 
     /** fixtures 优先，持久化条目按 filePath 去重；缺失文件保留并打 missing 标记（P2-1）。 */
@@ -675,24 +996,12 @@ class LibraryStore(
     /** 把 SAF 文档复制进 _pb_files；临时文件名带 uuid，并发导入不会互踩。 */
     private suspend fun copyUriToLibrary(uri: Uri, prefix: String): CopiedFile {
         val dir = libraryDir()
+        // 只有 URI path 末段也不可读（如纯数字 content id、无 path）时才保留占位；file:// 走文件名回退。
         val displayName = queryDisplayName(uri) ?: "未命名"
         val extension = displayName.substringAfterLast('.', "").lowercase()
         // 有的文件选择器不给扩展名，用 MIME 兜底，避免把 PDF 当 EPUB 存下来。
         val mimeType = runCatching { context.contentResolver.getType(uri) }.getOrNull()
-        val format = when {
-            extension == "pdf" || mimeType == "application/pdf" -> BookFormat.Pdf
-            extension == "epub" || mimeType == "application/epub+zip" -> BookFormat.Epub
-            extension == "fb2" || mimeType == "application/x-fictionbook+xml" -> BookFormat.Fb2
-            // HTML 的通用 MIME 只有 text/html，与纯文本不冲突；html 与 htm 视为同一格式。
-            extension == "html" || extension == "htm" || extension == "xhtml" ||
-                mimeType == "text/html" -> BookFormat.Html
-            // 纯文本没有魔数：扩展名优先，MIME 兜底（md 先于 txt，因为通用 MIME 都是 text/plain）。
-            extension == "md" || extension == "markdown" ||
-                mimeType == "text/markdown" -> BookFormat.Markdown
-            extension == "txt" || extension == "text" ||
-                mimeType == "text/plain" -> BookFormat.Text
-            else -> BookFormat.Unsupported
-        }
+        val format = bookFormatForImport(displayName, mimeType)
         val safeExtension = sanitizeCopyExtension(extension, format)
         // 唯一文件名带 uuid：同一毫秒并发导入/下载也不会互相覆盖。
         val destination = File(
@@ -713,7 +1022,11 @@ class LibraryStore(
         return CopiedFile(destination, displayName)
     }
 
-    private fun queryDisplayName(uri: Uri): String? = runCatching {
+    /** provider 的 DISPLAY_NAME 优先；file:// 或 provider 不提供名字时，从 URI path 末段回退。 */
+    private fun queryDisplayName(uri: Uri): String? =
+        resolveDisplayName(queryProviderDisplayName(uri), uri.toString())
+
+    private fun queryProviderDisplayName(uri: Uri): String? = runCatching {
         context.contentResolver
             .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
@@ -809,31 +1122,49 @@ internal suspend fun copySourceToFile(
 }
 
 /**
- * P2-1：fixtures + 持久化索引的合并规则（纯函数，可单测）。
+ * D0：把旧索引里未固化的身份一次性 pin 住。
  *
- * - fixtures 优先；持久化条目按 filePath 去重、id 冲突时重新分配（沿用原行为）；
- * - **文件已不存在的持久化条目不丢**：保留并打上 [MISSING_TAG]，等文件回来时再清掉标记。
- *   之前直接跳过会让索引回写时永久清掉该条目（默认下载目录的书没有 _pb_files 冷启扫描兜底，
- *   重导又会换新 id → 阅读进度/封面全丢）。
+ * 旧 JSON 缺字段时 [Book.stableKey] 为 null；pin 只按当前 tags 派生一次，之后 copy/tag 富化都不再重算。
+ * 只有 legacy:<旧id> 是缺字段时的兜底键：同组含未 pin 旧记录且指向不同文件时无法判断归属，
+ * 直接报身份冲突并让调用方保留源字节；zlib/sha256/saf-uri/fp 的显式同 key 跨 path 是合法 alias。
+ */
+internal fun pinBookIdentities(books: List<Book>): List<Book> {
+    val byKey = HashMap<String, MutableList<Book>>()
+    books.forEach { book ->
+        // 未 pin 的旧行先按当前 tags 派生一次；显式 key 原样参与冲突检查，但只有组内存在
+        // 未 pin 旧行时才报冲突，纯显式 alias 仍按契约保留。
+        val key = book.stableKey ?: StableKey.stableKeyFor(book.id, book.tags)
+        byKey.getOrPut(key) { ArrayList() } += book
+    }
+    byKey.forEach { (key, group) ->
+        if (group.none { it.stableKey == null }) return@forEach
+        // 只有 legacy:<旧id> 是「旧索引缺字段时按 raw id 派生」的兜底键，跨文件的同名 legacy
+        // 无法判定归属；zlib/sha256/saf-uri/fp 是从 tags 得到的确定身份，同 key 多 path 是合法 alias。
+        if (!key.startsWith(StableKey.LEGACY_PREFIX)) return@forEach
+        val paths = group.mapTo(LinkedHashSet()) { pathKey(it.filePath) }
+        if (paths.size > 1) {
+            throw IllegalStateException(
+                "书籍身份冲突：未 pin 的旧记录共享 " + key + " 但指向多个文件 " + paths,
+            )
+        }
+    }
+    return books.map { it.withPinnedIdentity() }
+}
+
+/**
+ * P2-1 / D0：fixtures + 持久化索引的合并规则（纯函数，可单测）。
+ *
+ * - 持久索引优先：先 pin 持久行，保留其评分/tags/repoint 结果；fixture 只补 key 尚未出现的条目，id 被占用时让出 handle；
+ * - 同一 path 只有 key 也相同才合并；同 path 不同 key 必须保留两条（fixtures 的 id2/3 就是反例）；
+ * - 持久行 raw id 冲突时只后一条换 UI handle；fixture 的 id 被占用时同样让出 handle，stableKey 原样保留；
+ * - 文件已不存在的持久化条目不丢，保留并打上 [MISSING_TAG]，等文件回来时再清掉标记。
  */
 internal fun mergePersistedBooks(fixtures: List<Book>, persisted: List<Book>, dir: File): List<Book> {
-    val merged = ArrayList<Book>(fixtures.size + persisted.size)
-    val seenPaths = HashSet<String>(fixtures.size + persisted.size)
-    val seenIds = HashSet<Long>(fixtures.size + persisted.size)
-    // task-42：评分只存在索引里，而 fixtures 优先会按同一路径挤掉持久化条目——若不一并把评分捞出来，
-    // 每次冷启都会把样书的评分抹掉（并随回写把磁盘上的也删掉）。评分以索引为准，fixtures 只作兜底默认值。
-    val ratingsByPath = HashMap<String, Int>(persisted.size)
-    persisted.forEach { stored ->
-        val rating = stored.rating ?: return@forEach
-        ratingsByPath.putIfAbsent(pathKey(resolveLocal(stored, dir).filePath), rating)
-    }
-    fixtures.forEach { book ->
-        seenPaths += pathKey(book.filePath)
-        seenIds += book.id
-        val rating = ratingsByPath[pathKey(book.filePath)] ?: book.rating
-        merged += if (rating == book.rating) book else book.copy(rating = rating)
-    }
-    persisted.forEach { stored ->
+    val persistedRows = ArrayList<Book>(persisted.size)
+    val persistedPairs = HashSet<Pair<String, String>>(persisted.size)
+    val persistedKeys = HashSet<String>(persisted.size)
+    val usedIds = HashSet<Long>(persisted.size)
+    pinBookIdentities(persisted).forEach { stored ->
         val book = resolveLocal(stored, dir)
         val present = File(book.filePath).exists()
         val normalized = when {
@@ -841,22 +1172,48 @@ internal fun mergePersistedBooks(fixtures: List<Book>, persisted: List<Book>, di
             !present && MISSING_TAG !in book.tags -> book.copy(tags = book.tags + MISSING_TAG)
             else -> book
         }
-        if (!seenPaths.add(pathKey(normalized.filePath))) return@forEach
-        val idFixed = if (seenIds.add(normalized.id)) {
+        val pair = pathKey(normalized.filePath) to normalized.identityKey
+        if (!persistedPairs.add(pair)) return@forEach
+        persistedKeys += normalized.identityKey
+        val idFixed = if (usedIds.add(normalized.id)) {
             normalized
         } else {
-            normalized.copy(id = freshBookId(seenIds))
+            // 同 raw id 不同显式 key：只换 UI handle，不重算/改写身份。
+            normalized.copy(id = freshBookId(usedIds))
         }
-        merged += idFixed
+        persistedRows += idFixed
     }
-    return merged
+
+    val fixtureRows = ArrayList<Book>(fixtures.size)
+    val fixturePairs = HashSet<Pair<String, String>>(fixtures.size)
+    fixtures.forEach { stored ->
+        val book = resolveLocal(stored.withPinnedIdentity(), dir)
+        val key = book.identityKey
+        // fixture 只补持久索引没有的身份；同 key 的 fixture 不能覆盖持久 metadata/评分。
+        if (key in persistedKeys) return@forEach
+        val pair = pathKey(book.filePath) to key
+        if (!fixturePairs.add(pair)) return@forEach
+        // fixture 的 raw id 被持久行/更早 fixture 占用时让出 handle（不丢行、不改 key）；
+        // 这里只改 UI id，stableKey 仍是 fixture 自己的身份。
+        val fixtureId = if (usedIds.add(book.id)) book.id else freshBookId(usedIds)
+        fixtureRows += if (fixtureId == book.id) book else book.copy(id = fixtureId)
+    }
+    return fixtureRows + persistedRows
 }
 
-/** fixtures 里的 file_path 是设备绝对路径，换成 _pb_files 下的本地文件（存在才换）。 */
+/**
+ * fixtures 里的 file_path 是设备绝对路径，换成 _pb_files 下的本地文件（存在才换）。
+ *
+ * task-96：先保留仍然存在的 declared 路径；只有旧路径缺失时才做 flat 同 basename 兼容重定位。
+ * 缺失的 declared 若位于 html-bundle-* 包内，绝不拿顶层同名 flat 文件顶替——那会让一本目录包
+ * 悄悄变成另一个入口，甚至让包内资源/真实入口被遮蔽。包入口丢了应走孤儿判定，不是 shadow。
+ */
 internal fun resolveLocal(book: Book, dir: File): Book {
     val declared = File(book.filePath)
+    if (declared.isFile) return book
+    if (declared.parentFile?.name?.startsWith(HTML_BUNDLE_PREFIX) == true) return book
     val local = File(dir, declared.name)
-    return if (local.exists()) book.copy(filePath = local.absolutePath) else book
+    return if (local.isFile) book.copy(filePath = local.absolutePath) else book
 }
 
 /** P2-3：书架里按 zlib tag 找已有条目（下载记录重复导入时不再复制/登记第二条）。 */
@@ -889,7 +1246,7 @@ internal fun newestBook(books: List<Book>): Book? =
 internal fun findNewestUsableBookByTag(
     books: List<Book>,
     tag: String,
-    isUsable: (Book) -> Boolean = { isUsableImportedFile(File(it.filePath)) },
+    isUsable: (Book) -> Boolean = { isUsableImportedEntry(File(it.filePath)) },
 ): Book? {
     if (tag.isBlank()) return null
     val matches = books.filter { tag in it.tags }
@@ -913,7 +1270,7 @@ internal fun findIdempotentBook(
     books: List<Book>,
     filePath: String,
     tags: List<String>,
-    isUsable: (Book) -> Boolean = { isUsableImportedFile(File(it.filePath)) },
+    isUsable: (Book) -> Boolean = { isUsableImportedEntry(File(it.filePath)) },
 ): Book? {
     val target = pathKey(filePath)
     // 同路径优先：调用方 registerFile 会按本处文件是否存在/校验器决定是否 repoint，不在查找阶段过滤。
@@ -942,7 +1299,7 @@ internal fun findDuplicateImport(
     books: List<Book>,
     uriTag: String,
     fingerprintTag: String?,
-    fileExists: (Book) -> Boolean = { isUsableImportedFile(File(it.filePath)) },
+    fileExists: (Book) -> Boolean = { isUsableImportedEntry(File(it.filePath)) },
 ): DuplicateImport? {
     // task-83：命中条目必须是结构完整的文件；同 tag 多命中取最新，避免旧坏条目挡住新副本。
     if (uriTag.isNotBlank()) {
@@ -1236,6 +1593,86 @@ internal fun sanitizeCopyExtension(rawExtension: String, format: BookFormat): St
             BookFormat.Unsupported -> "bin"
         }
     }
+}
+
+/** 反斜杠的 ASCII 码；避免在字符串/字符字面量里引入转义。 */
+private const val BACKSLASH_CHAR_CODE = 92
+
+/**
+ * 导入格式判定：沿用原顺序（PDF/EPUB/FB2/HTML/Markdown/Text）与扩展名/MIME 优先级，
+ * 并补齐 AndroidManifest.xml 已声明的 MIME 别名。纯字符串函数，JVM 单测不依赖 Android framework。
+ */
+internal fun bookFormatForImport(displayName: String, mimeType: String?): BookFormat {
+    val extension = displayName.substringAfterLast('.', "").lowercase(Locale.US)
+    val mime = mimeType?.lowercase(Locale.US)
+    return when {
+        extension == "pdf" || mime == "application/pdf" -> BookFormat.Pdf
+        extension == "epub" || mime == "application/epub+zip" -> BookFormat.Epub
+        extension == "fb2" ||
+            mime == "application/x-fictionbook+xml" ||
+            mime == "application/fb2" -> BookFormat.Fb2
+        // HTML 的通用 MIME 只有 text/html；xhtml 与 html 视为同一格式。
+        extension == "html" || extension == "htm" || extension == "xhtml" ||
+            mime == "text/html" || mime == "application/xhtml+xml" -> BookFormat.Html
+        // 纯文本没有魔数：扩展名优先，MIME 兜底（md 先于 txt，因为通用 MIME 都是 text/plain）。
+        extension == "md" || extension == "markdown" ||
+            mime == "text/markdown" || mime == "text/x-markdown" -> BookFormat.Markdown
+        extension == "txt" || extension == "text" ||
+            mime == "text/plain" -> BookFormat.Text
+        else -> BookFormat.Unsupported
+    }
+}
+
+/**
+ * provider DISPLAY_NAME 优先；缺失、空白或「未命名」时，从 URI path 末段回退。
+ * 纯字符串函数，供 queryDisplayName 调用并可在 JVM 单测直接覆盖。
+ */
+internal fun resolveDisplayName(providerName: String?, uriString: String?): String? {
+    val provider = providerName?.takeIf { it.isNotBlank() && it != "未命名" }
+    return provider ?: fallbackDisplayNameFromUri(uriString)
+}
+
+/**
+ * 从 file:// 或 content:// URI 的 path 末段取文件名并做百分号解码。
+ *
+ * 只返回可读文件名：解码后取最后一段；空白、点号/双点号、纯数字 content id 都返回 null。
+ * 这样 content://.../document/1234 不会被当成书名，file://.../My%20Book.epub 则得到 My Book.epub。
+ * 不访问 ContentResolver，避免 JVM 单测落到 not mocked。
+ */
+internal fun fallbackDisplayNameFromUri(uriString: String?): String? {
+    val raw = uriString?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    val scheme = raw.substringBefore(':', "").lowercase(Locale.US)
+    if (scheme != "file" && scheme != "content") return null
+    val afterScheme = raw.substringAfter(':', "")
+    val path = when {
+        afterScheme.startsWith("//") -> {
+            // 跳过 authority：content://authority 本身没有 path，不能把 authority 当文件名。
+            val rest = afterScheme.removePrefix("//")
+            val slash = rest.indexOf('/')
+            if (slash < 0) return null
+            rest.substring(slash)
+        }
+        else -> afterScheme
+    }.substringBefore('?').substringBefore('#')
+    val encodedLast = path.substringAfterLast('/', "")
+    if (encodedLast.isBlank()) return null
+    val decoded = decodeUriDisplayNameSegment(encodedLast) ?: return null
+    val name = decoded.substringAfterLast('/').substringAfterLast(BACKSLASH_CHAR_CODE.toChar()).trim()
+    return name.takeIf(::isUsableDisplayName)
+}
+
+private fun decodeUriDisplayNameSegment(value: String): String? = runCatching {
+    // URI path 里的 '+' 是字面量，不是空格；先保护再交给 URLDecoder。
+    URLDecoder.decode(value.replace("+", "%2B"), StandardCharsets.UTF_8.name())
+}.getOrNull()
+
+private fun isUsableDisplayName(name: String): Boolean {
+    if (name.isBlank() || name == "." || name == ".." || name == "未命名") return false
+    // Android 的 path 用 /，但 provider 可能给出反斜杠文件名；NUL 也不能进标题。
+    if (name.any { it == '/' || it.code == BACKSLASH_CHAR_CODE || it.code == 0 }) return false
+    if (name.all { it.isDigit() }) return false
+    return true
 }
 
 /** 纯文本类扩展名（大小写不敏感）→ 格式；TXT/Markdown 没有魔数，只能靠扩展名判定。 */
@@ -1533,6 +1970,29 @@ private fun libraryU32(bytes: ByteArray, offset: Int): Long =
         ((bytes[offset + 2].toLong() and 0xFFL) shl 16) or
         ((bytes[offset + 3].toLong() and 0xFFL) shl 24)
 
+/** 导入时读 EPUB OPF 元数据；解析失败/非 EPUB 返回 null，由调用方回退文件名。 */
+internal fun readImportedEpubMetadata(file: File): EpubMetadata? {
+    if (!file.extension.equals("epub", ignoreCase = true)) return null
+    return runCatching { EpubParser.open(file).use { it.book.metadata } }
+        .onFailure { Log.w(TAG, "epub metadata parse failed: " + file.name, it) }
+        .getOrNull()
+}
+
+private const val UNNAMED_EPUB_TITLE = "未命名"
+
+/**
+ * OPF 标题进入书架前的边界：解析器用「未命名」表示缺失，这里不能把占位符当真实书名。
+ * 真实标题保留；空白/「未命名」回退到复制的显示名去扩展名，保持原有文件名语义。
+ */
+internal fun importTitleFor(metadataTitle: String?, displayName: String): String {
+    val title = metadataTitle?.trim()
+    return if (title != null && title.isNotEmpty() && title != UNNAMED_EPUB_TITLE) {
+        title
+    } else {
+        displayName.substringBeforeLast('.', displayName)
+    }
+}
+
 /** 冷启恢复条目的标题：复制用的「prefix-时间戳-uuid」没有语义，统一用可读占位。 */
 internal fun recoveredBookTitle(file: File): String {
     val base = file.nameWithoutExtension
@@ -1558,7 +2018,33 @@ internal data class LibraryFileCandidate(
     val author: String? = null,
     val tags: List<String> = emptyList(),
     val addedAt: String? = null,
+    /** 完整容器的校验证据；散文件留空，继续嗅探内容。 */
+    val bundle: HtmlBundleEntry? = null,
 )
+
+/** 清单已验证的片段 HTML 按容器格式恢复，不再用网页骨架筛掉合法入口。 */
+internal fun htmlBundleRecoveryCandidates(
+    libraryDir: File,
+    knownPaths: Set<String> = emptySet(),
+    deletedNames: Set<String> = emptySet(),
+): List<LibraryFileCandidate> {
+    val normalizedKnownPaths = knownPaths.mapTo(HashSet(knownPaths.size)) {
+        canonicalRecoveryPathKey(File(it))
+    }
+    return ManagedHtmlBundle(libraryDir).completeEntries { entry ->
+        canonicalRecoveryPathKey(entry) !in normalizedKnownPaths &&
+            entry.name !in deletedNames && isHtmlFile(entry) && entry.length() > 0L
+    }.map { bundle ->
+        LibraryFileCandidate(
+            file = bundle.entryFile,
+            tags = listOf(bundle.metadata.sourceTag, bundle.metadata.fingerprintTag, RECOVERED_TAG).distinct(),
+            bundle = bundle,
+        )
+    }
+}
+
+private fun canonicalRecoveryPathKey(file: File): String =
+    runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
 
 // -------------------------------------------------------------------- 索引持久化
 
@@ -1583,6 +2069,43 @@ internal fun readBookRating(raw: Any?): Int? {
     if (whole < MIN_BOOK_RATING || whole > MAX_BOOK_RATING) return null
     return if (number.toDouble() == whole.toDouble()) whole.toInt() else null
 }
+
+/**
+ * 用户标签的规范化：trim → 去空 → 去重（保留首次出现顺序）。
+ *
+ * 只处理「用户自己写的标签」。身份 tags（SAF URI / 内容指纹 / zlib id）不经过这里，
+ * 因此 [StableKey] 与导入去重都不受用户标签影响。
+ *
+ * 纯 JVM 函数：写入侧（[LibraryStore.updateMetadata]）、解码侧
+ * （[JsonLibraryIndexCodec.decode]）与详情页输入解析共用同一份规则，单测直接打。
+ */
+internal fun normalizeUserTags(raw: List<String>): List<String> {
+    val out = ArrayList<String>(raw.size)
+    raw.forEach { value ->
+        val tag = value.trim()
+        if (tag.isNotEmpty() && tag !in out) out += tag
+    }
+    return out
+}
+
+/**
+ * 详情页保存时书名的规范化：trim 后为空 = 非法。
+ *
+ * 返回 null 表示「这次写入不该发生」：界面据此禁用保存按钮，写侧据此拒绝落盘 ——
+ * 两层用同一个判据，不会出现「按钮亮着但写入被静默丢掉」。
+ */
+internal fun normalizeBookTitle(raw: String): String? = raw.trim().takeIf { it.isNotEmpty() }
+
+/** 作者：trim 后为空统一存 null，与「导入时没有作者」同一形态，界面显示「未知作者」。 */
+internal fun normalizeBookAuthor(raw: String?): String? =
+    raw?.trim()?.takeIf { it.isNotEmpty() }
+
+/**
+ * 索引里 userTags 数组的读取：非字符串项丢弃，其余交给 [normalizeUserTags]。
+ * 脏值（手改的 books.json、旧字段残留）只影响该字段，不让整份索引解析失败。
+ */
+internal fun readUserTags(raw: List<Any?>): List<String> =
+    normalizeUserTags(raw.mapNotNull { it as? String })
 
 /** books.json 的编解码；抽成接口便于 JVM 单测注入（本地单测里 android.jar 的 org.json 是 not mocked）。 */
 internal interface LibraryIndexCodec {
@@ -1620,6 +2143,14 @@ internal class JsonLibraryIndexCodec : LibraryIndexCodec {
                     }
                 }
             }
+            // 用户标签与身份 tags 分属两个字段；旧索引没有 userTags 时是空列表，不是「读到 tags」。
+            // optJSONArray 对缺失/非数组都返回 null，脏条目只丢这个字段。
+            val userTags = item.optJSONArray("userTags")?.let { tagArray ->
+                (0 until tagArray.length()).map { tagIndex -> tagArray.optString(tagIndex) }
+            }.orEmpty()
+            // D0：旧索引缺字段/脏字段显式 null，交给 load/ensure 阶段 pin；不能在这里按 tags 重猜。
+            val stableKey = StableKey.readPersistedIdentity(item.opt("stableKey"))
+                ?: StableKey.readPersistedIdentity(item.opt("stable_key"))
             out += Book(
                 id = item.optLong("id", 0L),
                 title = title,
@@ -1632,6 +2163,8 @@ internal class JsonLibraryIndexCodec : LibraryIndexCodec {
                 tags = tags,
                 // task-42：旧索引没有该字段 / JSON null / 越界脏值都按「未评分」读入，不让整份索引解析失败。
                 rating = readIndexRating(item),
+                stableKey = stableKey,
+                userTags = readUserTags(userTags),
             )
         }
         return out
@@ -1653,9 +2186,13 @@ internal class JsonLibraryIndexCodec : LibraryIndexCodec {
         .put("fileSize", book.fileSize)
         .put("addedAt", book.addedAt ?: JSONObject.NULL)
         .put("tags", JSONArray(book.tags))
+        // 用户标签单独一个字段：不会写回 tags，也就不会影响 stableKey 与去重。
+        .put("userTags", JSONArray(book.userTags))
         // task-42：null 必须落成 JSON null——org.json 的 put(name, null) 是「删键」，
         // 会让「清除评分」写成字段缺失（读回语义相同，但索引文本要与约定一致、便于排查）。
         .put("rating", book.rating ?: JSONObject.NULL)
+        // D0：身份在创建时固化；写出前兜底 pin 一次，不允许把 null 身份持久化成缺失字段。
+        .put("stableKey", book.withPinnedIdentity().identityKey)
 }
 
 /** task-81：LibraryIndexStore.load 的读结果，供 LibraryStore 在写回前决定下载补扫。 */
@@ -1784,6 +2321,8 @@ internal class LibraryIndexStore(
             val read = readIndexLocked()
             throwIfQuarantineFailedLocked(read)
             val merged = merge(read.books)
+            // D0：merge 后、recover 前固化旧 JSON 缺省的身份；pin 失败/冲突时本次不写盘也不提交。
+            val pinned = pinBookIdentities(merged)
             val candidates = recover(
                 LibraryIndexLoadInfo(
                     rebuilt = read.rebuilt,
@@ -1791,9 +2330,9 @@ internal class LibraryIndexStore(
                     corrupted = read.corrupted,
                     markerOnly = read.markerOnly,
                 ),
-                merged,
+                pinned,
             )
-            val final = adoptCandidatesLocked(merged, candidates)
+            val final = adoptCandidatesLocked(pinned, candidates)
             if (read.corrupted || final != read.books) {
                 // 回写失败直接抛（与写路径一致）：不提交内存，由调用方提示错误并允许重试；
                 // 否则会出现「内存有书、磁盘还是旧/损坏内容」的不一致。
@@ -1844,10 +2383,20 @@ internal class LibraryIndexStore(
         if (!file.isFile) return Result.failure(IllegalArgumentException("文件不存在或不可读"))
         return try {
             var repointCleanup: RepointCleanup? = null
+            var repointedBundle: Pair<Book, File>? = null
             val outcome = mutex.withLock {
                 ensureLoadedLocked()
+                // task-96：预检之后、拿锁之前文件可能刚被 release 删除；锁内必须再查一次，
+                // 否则会把已不存在的入口写进索引，让书架指向空洞。
+                if (!file.isFile) throw IllegalArgumentException("文件不存在或不可读")
                 // 幂等命中：同路径优先；否则按 identity tag（zlib:<bookId> / SAF URI / 内容指纹）。
-                val existing = findIdempotentBook(committed, file.absolutePath, tags)
+                val usability = HashMap<String, Boolean>()
+                fun usable(candidate: File): Boolean = usability.getOrPut(pathKey(candidate.absolutePath)) {
+                    isUsableImportedEntry(candidate)
+                }
+                val existing = findIdempotentBook(committed, file.absolutePath, tags) {
+                    usable(File(it.filePath))
+                }
                 if (existing != null) {
                     // P1-1 task-63：tag 命中但书架条目指向的文件已不存在（旧下载文件被移走/清掉）时，
                     // 把路径更新到这次真正落盘的文件并清 missing；否则书架会永远指向缺失路径，新文件成孤儿。
@@ -1857,9 +2406,10 @@ internal class LibraryIndexStore(
                     // task-102：区分「确认损坏 / 读失败或无法判定」；UNKNOWN 绝不能据此删旧文件。
                     val oldIntegrity = if (hitByPath) null else classifyImportedFile(existingFile)
                     val structurallyUsable = if (hitByPath) {
-                        existingFile.isFile
+                        // 包入口同路径命中也要整棵树校验；普通 flat 文件保持旧的 isFile 语义。
+                        if (isHtmlBundleEntry(existingFile)) usable(existingFile) else existingFile.isFile
                     } else {
-                        oldIntegrity == ImportedFileIntegrity.COMPLETE
+                        usable(existingFile)
                     }
                     val missingFile = !structurallyUsable ||
                         (existingFileValidator != null && !existingFileValidator(existingFile))
@@ -1886,7 +2436,11 @@ internal class LibraryIndexStore(
                     val addedTags = tags.filterNot { it in repointed.tags }.distinct().toMutableList()
                     // task-102 P2-2：repoint 到新文件后补内容指纹；旧 fp 已清掉，不补的话换 URI 再导入
                     // 无法走指纹快路径。只在 repoint 分支计算，正常同路径登记不额外读大文件。
-                    if (missingFile && !hitByPath) {
+                    // 95 的目录包 fp 描述整棵树（hash 含 entryName），不能在 repoint 时补成入口单文件 fp；
+                    // 仅 incoming 与 repointed 的 base tags 都没有 fp 时补普通内容指纹。
+                    val hasIncomingFingerprint = tags.any { it.startsWith(CONTENT_FINGERPRINT_TAG_PREFIX) }
+                    val hasBaseFingerprint = repointed.tags.any { it.startsWith(CONTENT_FINGERPRINT_TAG_PREFIX) }
+                    if (missingFile && !hitByPath && !hasIncomingFingerprint && !hasBaseFingerprint) {
                         contentFingerprintTag(file)?.takeIf { it !in repointed.tags && it !in addedTags }
                             ?.let(addedTags::add)
                     }
@@ -1903,6 +2457,7 @@ internal class LibraryIndexStore(
                         val version = commitLocked(next)
                         // task-102：索引写成功后只记录清理候选，不在锁内做删文件/改名/大文件校验。
                         if (missingFile && !hitByPath) {
+                            if (isHtmlBundleEntry(existingFile)) repointedBundle = existing to file
                             oldRepointedBrokenFile(existingFile, file.absolutePath, next, existing.id)?.let { old ->
                                 repointCleanup = RepointCleanup(
                                     oldFile = old,
@@ -1934,11 +2489,44 @@ internal class LibraryIndexStore(
             dispatchCommitted(outcome.books, outcome.version)
             // task-102：索引提交后再清理旧副本；删除/隔离/保留由三态判定，绝不先删后写。
             repointCleanup?.let(::performRepointCleanup)
+            repointedBundle?.let { (oldBook, newFile) -> releaseRepointedHtmlBundle(oldBook, newFile) }
             Result.success(outcome.value)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (throwable: Throwable) {
             Result.failure(throwable)
+        }
+    }
+
+    /** 校验放锁外；提交后用最新引用快照决定能否释放已确认损坏的旧资源树。 */
+    private suspend fun releaseRepointedHtmlBundle(oldBook: Book, newFile: File) {
+        val oldFile = File(oldBook.filePath)
+        val oldRoot = oldFile.parentFile ?: return
+        val newRoot = newFile.parentFile ?: return
+        val managed = ManagedHtmlBundle(File(dir, LIBRARY_DIR_NAME))
+        val oldEntry = managed.entryPoint(oldRoot) ?: return
+        val newEntry = managed.completeEntry(newRoot) ?: return
+        if (pathKey(oldEntry.path) != pathKey(oldFile.path) ||
+            pathKey(newEntry.path) != pathKey(newFile.path)) return
+        if (HtmlBundleManifest.classifyContents(newRoot) != HtmlBundleIntegrity.COMPLETE) return
+        val oldIntegrity = HtmlBundleManifest.classifyContents(oldRoot)
+        if (oldIntegrity == HtmlBundleIntegrity.UNKNOWN) return
+        mutex.withLock {
+            if (!newFile.isFile || committed.none { pathKey(it.filePath) == pathKey(newFile.path) }) return@withLock
+            val plan = managed.release(listOf(oldBook), committed)
+            log("repoint html release candidates=" + plan.deleteTrees.size +
+                " referenced=" + plan.keepReferenced.size + " unknown=" + plan.keepIncomplete.size, null)
+            plan.deleteTrees.forEach { tree ->
+                if (oldIntegrity == HtmlBundleIntegrity.CORRUPT) {
+                    val deleted = deleteHtmlBundleTree(tree)
+                    log("repoint html tree deleted=" + deleted + " path=" + tree.absolutePath, null)
+                } else {
+                    // 完整但被额外 validator 否决的旧副本保留字节，同时移出孤儿扫描命名空间。
+                    val target = File(tree.parentFile, ".deleted-" + tree.name + "-" + UUID.randomUUID())
+                    val renamed = runCatching { tree.renameTo(target) }.getOrDefault(false)
+                    log("repoint html tree quarantined=" + renamed + " path=" + tree.absolutePath, null)
+                }
+            }
         }
     }
 
@@ -2046,6 +2634,22 @@ internal class LibraryIndexStore(
         return outcome.value
     }
 
+    /**
+     * task-96：在索引同一把 mutex 内，把 latest committed 的 remaining 交给纯文件 release。
+     * 调用方必须已经把本次删除/回收提交进索引；本方法不写盘、不提交、不回调。
+     * 回调禁止再进入索引/SQL/Main（会等待同一把锁）；删除失败由回调自行记录，不回滚索引。
+     */
+    internal suspend fun releaseRemovedFiles(
+        removed: List<Book>,
+        release: (removed: List<Book>, remaining: List<Book>) -> Unit,
+    ) {
+        if (removed.isEmpty()) return
+        mutex.withLock {
+            ensureLoadedLocked()
+            release(removed, committed)
+        }
+    }
+
     /** 按 id 删除并回写索引，返回真正被移除的条目（供调用方删文件）。 */
     suspend fun remove(ids: Set<Long>): List<Book> = removeWithSnapshot(ids).removed
 
@@ -2073,6 +2677,47 @@ internal class LibraryIndexStore(
                     val version = commitLocked(next)
                     Committed<Book?>(updated, next, version)
                 }
+            }
+        }
+        dispatchCommitted(outcome.books, outcome.version)
+        return outcome.value
+    }
+
+    /**
+     * 详情页元数据的写入口：书名 / 作者 / 用户标签。
+     *
+     * 与 [setRating] 完全同一条串行写路径（同一把 [mutex]、锁内以最新 [committed] 为基准、
+     * 唯一 tmp + fsync + 原子 rename、写成功后才 [commitLocked]）：
+     * - 书名 trim 后为空 → 返回 null，不写盘（界面侧用同一个 [normalizeBookTitle] 禁用保存）；
+     * - 未知 id → 返回 null，不写盘、不提交内存；
+     * - 与现有值完全相同 → 幂等命中，不重写索引，仍返回当前条目；
+     * - 写盘失败直接抛给调用方：内存与磁盘都保持旧值，不会留下半写状态。
+     */
+    suspend fun updateMetadata(
+        bookId: Long,
+        title: String,
+        author: String?,
+        userTags: List<String>,
+    ): Book? {
+        val normalizedTitle = normalizeBookTitle(title) ?: return null
+        val normalizedAuthor = normalizeBookAuthor(author)
+        val normalizedTags = normalizeUserTags(userTags)
+        val outcome = mutex.withLock {
+            ensureLoadedLocked()
+            val existing = committed.firstOrNull { it.id == bookId }
+                ?: return@withLock Committed<Book?>(null, committed, committedVersion)
+            val updated = existing.copy(
+                title = normalizedTitle,
+                author = normalizedAuthor,
+                userTags = normalizedTags,
+            )
+            if (updated == existing) {
+                Committed<Book?>(existing, committed, committedVersion)
+            } else {
+                val next = committed.map { if (it.id == bookId) updated else it }
+                writeIndexLocked(next) // 写失败直接抛：内存/磁盘都不动，编辑态保留在原值上。
+                val version = commitLocked(next)
+                Committed<Book?>(updated, next, version)
             }
         }
         dispatchCommitted(outcome.books, outcome.version)
@@ -2121,10 +2766,17 @@ internal class LibraryIndexStore(
         val adopted = ArrayList<Book>(candidates.size)
         candidates.forEach { candidate ->
             val file = candidate.file
-            // 双重过滤：调用方已经筛过一遍，这里再兜一层——不接受目录、.tmp 半成品和非 epub/pdf 文件。
-            if (!isRecoverableLibraryFile(file)) return@forEach
+            if (!file.isFile || file.isHidden || file.length() <= 0L) return@forEach
+            val format = candidate.bundle?.takeIf { bundle ->
+                pathKey(bundle.entryFile.path) == pathKey(file.path) &&
+                    runCatching {
+                        bundle.bundleDir.parentFile?.canonicalFile == File(dir, LIBRARY_DIR_NAME).canonicalFile
+                    }.getOrDefault(false)
+            }?.let { BookFormat.Html } ?: run {
+                if (!isRecoverableLibraryFile(file)) return@forEach
+                sniffBookFormat(file) ?: return@forEach
+            }
             if (!knownPaths.add(pathKey(file.absolutePath))) return@forEach
-            val format = sniffBookFormat(file) ?: return@forEach
             adopted += Book(
                 id = freshBookId(usedIds),
                 title = candidate.title?.takeIf { it.isNotBlank() } ?: recoveredBookTitle(file),
@@ -2152,6 +2804,16 @@ internal class LibraryIndexStore(
         }
     }
 
+    /** 取不可变候选快照后在锁外校验；仅返回完整条目，不返回用于修复的坏文件。 */
+    suspend fun findUsableByTag(tag: String): Book? {
+        if (tag.isBlank()) return null
+        val candidates = mutex.withLock {
+            ensureLoadedLocked()
+            committed.filter { tag in it.tags }
+        }
+        return newestBook(candidates.filter { isUsableImportedEntry(File(it.filePath)) })
+    }
+
     /**
      * 写 API 的「先读」保护：还没 load 时先在锁内读入磁盘索引。
      * 否则 committed 初始为空，第一次 registerFile/remove 会把 books.json 重写成
@@ -2163,8 +2825,12 @@ internal class LibraryIndexStore(
         cleanupStaleTmpLocked()
         val read = readIndexLocked()
         throwIfQuarantineFailedLocked(read)
-        commitLocked(read.books)
-        syncEmptyMarkerLocked(read.books.isEmpty())
+        // D0：旧索引缺省 stableKey 时先 pin；字段确有变化就先成功写回，再提交内存。
+        // 写回/身份冲突失败都不 commit，避免 UI 看到无法持久化的身份。
+        val pinned = pinBookIdentities(read.books)
+        if (pinned != read.books) writeIndexLocked(pinned)
+        commitLocked(pinned)
+        syncEmptyMarkerLocked(pinned.isEmpty())
         loadedOnce = true
         lastLoadWasRebuilt = read.rebuilt
         // task-108 P2-3：marker-only 不能算「索引真丢」之外的可信空快照，保留补扫资格。
@@ -2595,3 +3261,25 @@ private const val SNAPSHOT_FUTURE_TOLERANCE_MS = 5 * 60_000L
 private const val MAX_DELETED_FILE_TOMBSTONES = 200
 private const val MISSING_TAG = "missing"
 private const val DOWNLOAD_HISTORY_FILE_NAME = "zlib_downloads.json"
+
+/**
+ * r3 D1-D3：从「本次删掉的 UI id」和「仍存活的 UI id」各自的 stableKey 解析结果里，
+ * 选出真正可以从 SQLite 删掉的数据库 id。
+ *
+ * 输入只接受 [CatalogSync.resolveBookIds] 产出的 uiId → dbId 精确映射：
+ * - 解析不到 dbId 的 removed（DB 里没有这个 stable_key、或身份尚未 pin）→ 什么都不删，宁可残留；
+ * - 同一 dbId 仍被任一 surviving UI id 引用（同 stable_key 的别名/双条）→ 整行保留；
+ * - 不做 filePath / legacyId / contentHash 推断，也不做合并或 rekey。
+ *
+ * 纯函数，便于 JVM 直接锁住「存活别名保护」这条语义。
+ */
+internal fun selectRemovedDatabaseIds(
+    removedIds: Collection<Long>,
+    remainingIds: Collection<Long>,
+    uiToDatabaseId: Map<Long, Long>,
+): Set<Long> {
+    val removedDatabaseIds = removedIds.mapNotNullTo(HashSet()) { uiToDatabaseId[it] }
+    if (removedDatabaseIds.isEmpty()) return emptySet()
+    val survivingDatabaseIds = remainingIds.mapNotNullTo(HashSet()) { uiToDatabaseId[it] }
+    return removedDatabaseIds - survivingDatabaseIds
+}

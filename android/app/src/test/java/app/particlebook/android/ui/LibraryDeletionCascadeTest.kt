@@ -136,6 +136,10 @@ class LibraryDeletionCascadeTest {
         assertTrue("删书要通知下载记录级联清理", source.contains("LibraryRemovalBus.notifyRemoved(removed)"))
         assertTrue("加载时不能合并已删样书", source.contains("filterDeletedSeedBooks"))
         assertTrue("启动时不再复制已删样书", source.contains("Assets.deletedSeedNames"))
+        assertTrue("主删除链要清已删书标注", source.contains("clearRemovedAnnotations(removed)"))
+        assertTrue("主删除链要物理清书行与派生表", source.contains("purgeRemovedBookRows(removed)"))
+        assertTrue("静默回收链也要物理清书行", source.contains("purgeRemovedBookRows(reclaimed)"))
+        assertTrue("物理删行后要令标注 canonical 缓存失效", source.contains("invalidateCanonicalIds(setOf(databaseId))"))
     }
 
     @Test

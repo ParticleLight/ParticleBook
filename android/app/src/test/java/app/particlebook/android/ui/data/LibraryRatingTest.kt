@@ -1,5 +1,7 @@
 package app.particlebook.android.ui.data
 
+import app.particlebook.android.data.StableKey
+
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CyclicBarrier
@@ -291,7 +293,7 @@ class LibraryRatingTest {
 
     @Test
     fun productionCodecAndBridgeWireRating() {
-        val storeSource = sourceFile("main/java/app/particlebook/android/ui/data/LibraryStore.kt")
+        val storeSource = sourceFile("src/main/java/app/particlebook/android/ui/data/LibraryStore.kt")
         assertTrue("写入侧 null 必须落 JSON null", storeSource.contains(".put(\"rating\", book.rating ?: JSONObject.NULL)"))
         assertTrue("读取侧要判字段缺失 / JSON null", storeSource.contains("item.isNull(\"rating\")"))
         assertTrue("读取侧复用纯函数判定", storeSource.contains("readBookRating(item.opt(\"rating\"))"))
@@ -302,7 +304,7 @@ class LibraryRatingTest {
                 storeSource.contains("writeIndexLocked(next)"),
         )
 
-        val bridgeSource = sourceFile("main/java/app/particlebook/android/ui/data/LibraryCatalogBridge.kt")
+        val bridgeSource = sourceFile("src/main/java/app/particlebook/android/ui/data/LibraryCatalogBridge.kt")
         assertTrue("bookRows 要把 rating 映射到 BookRow", bridgeSource.contains("rating = book.rating"))
     }
 
@@ -393,6 +395,7 @@ private class RatingIndexCodec : LibraryIndexCodec {
             }
             append(']')
             append(",\"rating\":").append(book.rating?.toString() ?: "null")
+            append(",\"stableKey\":").append(TestJson.quote(book.withPinnedIdentity().identityKey))
             append('}')
         }
         append("]}")
@@ -405,6 +408,8 @@ private class RatingIndexCodec : LibraryIndexCodec {
             val item = TestJson.asObject(raw, "books[] 条目")
             val filePath = item["filePath"] as? String
                 ?: throw IllegalArgumentException("books[] 缺少 filePath")
+            val stableKey = StableKey.readPersistedIdentity(item["stableKey"])
+                ?: StableKey.readPersistedIdentity(item["stable_key"])
             Book(
                 id = item["id"] as? Long ?: throw IllegalArgumentException("books[] 缺少 id"),
                 title = item["title"] as? String ?: "未命名",
@@ -417,6 +422,7 @@ private class RatingIndexCodec : LibraryIndexCodec {
                     .map { it as String },
                 // 与生产 readIndexRating 同语义：缺字段/JSON null 先归 null，其余交给同一个纯函数。
                 rating = readBookRating(item["rating"]),
+                stableKey = stableKey,
             )
         }
     }

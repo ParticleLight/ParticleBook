@@ -21,14 +21,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
-import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -40,11 +39,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.particlebook.android.ui.FilterActiveChip
 import app.particlebook.android.ui.Spacing
 import app.particlebook.android.ui.cover.BookCover
 import app.particlebook.android.ui.data.Book
-import app.particlebook.android.ui.data.ReadingProgress
+import app.particlebook.android.ui.bookProgressState
 
 /**
  * 横屏书架列表（spec §2.1.8 C 方案）。
@@ -60,12 +58,11 @@ val ShelfRowHeight = 92.dp
 val ShelfThumbWidth = 48.dp
 val ShelfThumbHeight = 72.dp
 
-/** 段头单行 48dp：标题 + 计数 + 排序入口（竖屏网格的段头是 24/8 两段留白，横屏压扁成一行）。 */
+/** 段头单行 48dp：标题 + 计数（横屏排序/筛选入口固定在顶栏，段头不重复）。 */
 @Composable
 fun ShelfListHeader(
     title: String,
     count: Int,
-    onSortClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -81,9 +78,6 @@ fun ShelfListHeader(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.weight(1f))
-        IconButton(onClick = onSortClick) {
-            Icon(Icons.Outlined.Sort, contentDescription = "排序与筛选")
-        }
     }
 }
 
@@ -103,7 +97,7 @@ fun ShelfListRow(
     selectionMode: Boolean = false,
     selected: Boolean = false,
 ) {
-    val context = LocalContext.current
+    val progress by bookProgressState(book.id)
     val colors = MaterialTheme.colorScheme
     // 200% 字号：行高改为下限，书名/元数据允许两行，宁可撑高也不截断。
     val largeFont = LocalDensity.current.fontScale >= 1.3f
@@ -112,7 +106,7 @@ fun ShelfListRow(
         book.authorLabel,
         book.format.label,
         // 视觉上无进度不写「未读」（spec §2.1.3），只拼「已读 xx%」。
-        ReadingProgress.percentLabel(context, book.id),
+        progress?.percentLabel(),
     ).joinToString(" · ")
     // 选中时文本用配对内容色；未选中用常规正文色（不依赖 ListItem 默认色，它不读 contentColor）。
     val headlineColor = if (selected) colors.onSecondaryContainer else colors.onSurface
@@ -195,21 +189,17 @@ fun ShelfListRow(
     }
 }
 
-/** 横屏书架主体：段头（+生效中的筛选 chip）+ 书籍行；底部按胶囊上沿留白（128dp / 200% 136dp）。 */
+/** 横屏书架主体：段头 + 书籍行；生效筛选 chip 由 App 顶栏统一承载，底部按胶囊上沿留白（128dp / 200% 136dp）。 */
 @Composable
 fun ShelfList(
     books: List<Book>,
     headerTitle: String,
     headerCount: Int,
-    filterLabel: String?,
     selectionMode: Boolean,
     selectedIds: Set<Long>,
     onOpenBook: (Book) -> Unit,
     onEnterSelection: (Book) -> Unit,
     onToggleSelection: (Book) -> Unit,
-    onSortClick: () -> Unit,
-    onEditFilter: () -> Unit,
-    onClearFilter: () -> Unit,
     modifier: Modifier = Modifier,
     // 滚动状态由调用方持有：横屏/竖屏两条分支共用同一份「保存索引」，旋转后能回到原位置（§9.2 D1）。
     state: LazyListState = rememberLazyListState(),
@@ -234,15 +224,7 @@ fun ShelfList(
                 ShelfListHeader(
                     title = headerTitle,
                     count = headerCount,
-                    onSortClick = onSortClick,
                 )
-                if (filterLabel != null) {
-                    FilterActiveChip(
-                        label = "格式：" + filterLabel,
-                        onEdit = onEditFilter,
-                        onClear = onClearFilter,
-                    )
-                }
             }
         }
         items(books, key = { book -> book.id }) { book ->

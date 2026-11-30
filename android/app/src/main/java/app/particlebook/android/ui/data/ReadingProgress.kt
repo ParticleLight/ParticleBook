@@ -61,6 +61,8 @@ object ReadingProgress {
 
     fun fraction(context: Context, bookId: Long): Float? = snapshot(bookId)?.fraction()
 
+    fun isFinished(context: Context, bookId: Long): Boolean = snapshot(bookId)?.isFinished() == true
+
     fun a11yStatus(context: Context, bookId: Long): String = percentLabel(context, bookId) ?: "未读"
 
     /**
@@ -74,10 +76,23 @@ object ReadingProgress {
     @Volatile
     var pageObserver: ((bookId: Long, page: Int) -> Unit)? = null
 
-    fun saveEpubProgress(context: Context, bookId: Long, locator: ReaderLocator, page: Int, pages: Int) {
+    fun saveEpubProgress(
+        context: Context,
+        bookId: Long,
+        locator: ReaderLocator,
+        page: Int,
+        pages: Int,
+        bookFraction: Double? = null,
+    ) {
         if (locator is ReaderLocator.Epub) {
             pageObserver?.invoke(bookId, page)
-            save(bookId, locator, page, pages)
+            save(
+                bookId = bookId,
+                locator = locator,
+                page = page,
+                pages = pages,
+                bookFraction = bookFraction?.takeIf { it.isFinite() && it in 0.0..1.0 },
+            )
         }
     }
 
@@ -113,8 +128,14 @@ object ReadingProgress {
         }
     }
 
-    private fun save(bookId: Long, locator: ReaderLocator, page: Int, pages: Int) {
-        catalog.enqueue(bookId, locator, page, pages)
+    private fun save(
+        bookId: Long,
+        locator: ReaderLocator,
+        page: Int,
+        pages: Int,
+        bookFraction: Double? = null,
+    ) {
+        catalog.enqueue(bookId, locator, page, pages, bookFraction)
     }
 
     /** Called after the shelf commits. Clear only rows with no remaining shelf alias. */

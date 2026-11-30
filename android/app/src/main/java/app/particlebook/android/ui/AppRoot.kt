@@ -71,6 +71,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,21 +88,29 @@ import androidx.compose.ui.unit.dp
 import app.particlebook.android.data.LibraryRuntime
 import app.particlebook.android.data.ReadingSessionRecorder
 import app.particlebook.android.reader.ReaderLocator
+import app.particlebook.android.reader.search.SearchIndexFormat
+import app.particlebook.android.reader.search.SearchIndexing
 import app.particlebook.android.ui.about.AboutJson
 import app.particlebook.android.ui.about.ChangelogScreen
 import app.particlebook.android.ui.about.LicensesScreen
+import app.particlebook.android.ui.data.BatchImportItem
 import app.particlebook.android.ui.data.Book
 import app.particlebook.android.ui.data.BookFormat
-import app.particlebook.android.ui.shelf.ShelfSelectionScope
+import app.particlebook.android.ui.data.DownloadLocation
+import app.particlebook.android.ui.data.SearchIndexBackfill
 import app.particlebook.android.ui.data.LibraryCatalogBridge
 import app.particlebook.android.ui.data.LibraryStore
 import app.particlebook.android.ui.data.ReadingProgress
+import app.particlebook.android.ui.data.summarizeBatchImport
 import app.particlebook.android.ui.discover.BooklistDetailScreen
 import app.particlebook.android.ui.discover.BooklistsScreen
 import app.particlebook.android.ui.discover.CategoriesScreen
 import app.particlebook.android.ui.discover.CategoryListScreen
 import app.particlebook.android.ui.discover.DiscoverRepositoryProvider
 import app.particlebook.android.ui.discover.PopularScreen
+import app.particlebook.android.ui.shelf.ShelfSelectionScope
+import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
@@ -244,12 +253,39 @@ internal val NavStackSaver: Saver<List<NavEntry>, Any> = listSaver(
 )
 
 /**
+ * 系统「打开方式」URI 的消费判定：只有非空且 token 没消费过才导入。
+ * 抽成纯函数，JVM 单测覆盖“重建不重复消费 / 新 intent 必消费”。
+ */
+internal fun shouldConsumeViewIntent(
+    uri: String?,
+    token: Long,
+    lastConsumedToken: Long,
+): Boolean = !uri.isNullOrBlank() && token != lastConsumedToken
+
+/**
+ * 批量导入失败行要展示的文件名：SAF provider 的 DISPLAY_NAME 优先（provider 可能改过名），
+ * 取不到再退 URI 末段。查询走 ContentResolver，调用方负责放到 IO dispatcher。
+ */
+private fun importedFileLabel(context: Context, uri: Uri): String {
+    // provider 查询可能抛（权限被撤、provider 崩）：显示名只是提示，绝不因此中断整批导入。
+    val fromProvider = runCatching { DownloadLocation.displayName(context, uri) }.getOrNull()
+    if (!fromProvider.isNullOrBlank()) return fromProvider
+    return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "未知文件"
+}
+
+/**
  * App 根：竖屏 = 悬浮胶囊导航（书架 / 设置 / 导入）；手机横屏 = 左侧 NavigationRail（A2 几何不变）。
  * 打开书籍时全屏进入阅读器（不带导航），返回时刷新 Hero 的「最近阅读」。
+ *
+ * [viewIntentUri]/[viewIntentToken] 来自 Activity 的 ACTION_VIEW；两个参数都有默认值，
+ * 旧的零参调用 `fun ParticleBookApp()`（预览 / 测试 / 旧入口）不用改。
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-fun ParticleBookApp() {
+fun ParticleBookApp(
+    viewIntentUri: String? = null,
+    viewIntentToken: Long = 0L,
+) {
     val context = LocalContext.current
     val preferences = remember { AppPreferences(context) }
     var themeModeName by rememberSaveable { mutableStateOf(preferences.themeMode.name) }
@@ -268,6 +304,8 @@ fun ParticleBookApp() {
     var progressLoadFailed by remember { mutableStateOf(false) }
     var progressRetry by remember { mutableIntStateOf(0) }
     var readerGeneration by remember { mutableLongStateOf(0L) }
+    // 系统 VIEW URI 已消费到哪个 token；rememberSaveable 保证旋转/重建后不会把同一份文件再导入一次。
+    var consumedViewIntentToken by rememberSaveable { mutableLongStateOf(Long.MIN_VALUE) }
     // 全文搜索命中位置：随本次打开一起交给阅读器，关闭阅读器即清空（重开同一本书不回到命中处）。
     var pendingJumpLocator by remember { mutableStateOf<Pair<Long, String>?>(null) }
     // 全文搜索覆盖层：压在 tab 之上、阅读器之下；命中后随开书一起关闭。
@@ -282,6 +320,8 @@ fun ParticleBookApp() {
     var detailBookId by rememberSaveable { mutableStateOf<Long?>(null) }
     val defaultSort = LibrarySort.entries.firstOrNull { it.name == defaultSortName }
         ?: LibrarySort.RecentRead
+    // 排序/筛选挂在外壳之上：横竖屏切换只换布局树，不重建这份状态。
+    val libraryFilterState = rememberLibraryFilterState(defaultSort)
 
     val store = remember { LibraryStore(context) }
     LaunchedEffect(Unit) { store.ensureLoaded() }
@@ -296,7 +336,7 @@ fun ParticleBookApp() {
     }
     // P1.5 发现面：数据源由 discover 包提供（zlib 落地前是“接入中”占位，不造假数据）。
     val discoverRepository = remember(appContext) { DiscoverRepositoryProvider.create(appContext) }
-    // 跨书全文搜索：查的是 search_documents（书被打开过一次后由 EpubSearchIndexing 建索引）。
+    // 跨书全文搜索：查的是 search_documents（已导入的 EPUB 会自动建索引；打开书也会补建）。
     val searchViewModel = remember(scope, appContext, store) {
         SearchViewModel(
             scope,
@@ -415,6 +455,28 @@ fun ParticleBookApp() {
         ReadingProgress.snapshots.collect { progressEpoch += 1 }
     }
 
+    // 书架首载后回填一次多格式全文索引（导入过的旧书可能从没被打开过）。
+    // 判定在纯函数 SearchIndexBackfill.plan 里：只挑有生产索引器、有 id、没有书级 checkpoint 的书；
+    // 逐个交给 SearchIndexing 自己的串行队列，不阻塞首屏，也不在这里并发索引。
+    var searchBackfillStarted by remember { mutableStateOf(false) }
+    LaunchedEffect(store.loading, books) {
+        if (store.loading || searchBackfillStarted || books.isEmpty()) return@LaunchedEffect
+        searchBackfillStarted = true
+        withContext(Dispatchers.IO) {
+            val indexStore = runCatching { LibraryRuntime.searchIndexStore(appContext) }.getOrNull()
+                ?: return@withContext
+            val pending = SearchIndexBackfill.plan(books) { format, bookId ->
+                // 单本查询失败按「没有 checkpoint」处理：宁可多请求一次，也不漏建索引。
+                runCatching { SearchIndexBackfill.isIndexed(indexStore, format, bookId) }
+                    .getOrDefault(false)
+            }
+            for (book in pending) {
+                val format = SearchIndexBackfill.formatOf(book) ?: continue
+                SearchIndexing.request(appContext, book.id, format, File(book.filePath))
+            }
+        }
+    }
+
     // 多选状态只在会话内有效（书源本身也还没有持久化）。
     var selectionMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -436,6 +498,74 @@ fun ParticleBookApp() {
         openBookId = -1L
     }
 
+    /**
+     * 多格式全文索引的触发口（导入成功 / 书架回填共用）：书级 checkpoint 已存在就不排队。
+     *
+     * 读一次 index_state 放到 IO；[SearchIndexing.request] 内部按书去重、并用 Semaphore(1)
+     * 串行索引，所以这里不为每本书另开并发通道。checkpoint 读失败就照旧请求一次——索引器还会按
+     * 文件 size/mtime 与算法版本判定，多请求一次是廉价的，漏建索引才不可接受。
+     */
+    fun requestIndexIfNeeded(book: Book) {
+        if (book.id <= 0L || book.filePath.isBlank()) return
+        val format = SearchIndexBackfill.formatOf(book) ?: return
+        scope.launch(Dispatchers.IO) {
+            val indexed = runCatching {
+                SearchIndexBackfill.isIndexed(
+                    LibraryRuntime.searchIndexStore(appContext),
+                    format,
+                    book.id,
+                )
+            }.getOrDefault(false)
+            if (!indexed) {
+                SearchIndexing.request(appContext, book.id, format, File(book.filePath))
+            }
+        }
+    }
+
+    /**
+     * 系统「打开方式」的落点：用户明确点开某个文件，所以不管格式都直接进阅读器
+     * （EPUB 也一样，这正是 VIEW intent 与书架点击的区别）。
+     *
+     * 选择器导入不走这里——批量结果由 [summarizeBatchImport] 决定提示与是否自动打开，
+     * 两条路径的唯一共同动作是 [requestIndexIfNeeded]。
+     *
+     * 先切阅读器，再把提示投递到 composition scope。showSnackbar 会挂起到超时
+     * （Short 约 4s），不能让它挡在 openReader 前面，否则 VIEW 打开要延迟数秒。
+     */
+    fun openSharedDocument(book: Book, alreadyInLibrary: Boolean) {
+        // 导入即建索引：不打开书也能被跨书搜索命中（重复导入的书若还没 checkpoint 也补一次）。
+        requestIndexIfNeeded(book)
+        val message = if (alreadyInLibrary) {
+            "已在书架：《" + book.title + "》"
+        } else {
+            "已导入《" + book.title + "》"
+        }
+        openReader(book, fromBookClick = false)
+        scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+
+    // ACTION_VIEW：token 只消费一次；重复点同一个文件会命中 LibraryStore 的 URI/内容指纹去重，不新增条目。
+    // 等书架首载完成再导入，避免冷启动时把「空索引」状态当成书架现状，也确保打开时 book 已在 store.books 里。
+    // 直接在 LaunchedEffect 里 import：新 token 会取消旧导入，避免两个 scope.launch 并发后旧结果把新书顶掉。
+    LaunchedEffect(viewIntentUri, viewIntentToken, store.loading) {
+        if (store.loading) return@LaunchedEffect
+        if (!shouldConsumeViewIntent(viewIntentUri, viewIntentToken, consumedViewIntentToken)) {
+            return@LaunchedEffect
+        }
+        consumedViewIntentToken = viewIntentToken
+        val incomingUri = viewIntentUri ?: return@LaunchedEffect
+        store.importDocument(Uri.parse(incomingUri))
+            .onSuccess { outcome ->
+                openSharedDocument(
+                    book = outcome.book,
+                    alreadyInLibrary = outcome.alreadyInLibrary,
+                )
+            }
+            .onFailure { throwable ->
+                snackbarHostState.showSnackbar("导入失败：" + (throwable.message ?: "未知错误"))
+            }
+    }
+
     LaunchedEffect(books, store.loading, openBookId) {
         if (!store.loading && openBookId >= 0L && openBook == null) closeReader()
     }
@@ -446,35 +576,68 @@ fun ParticleBookApp() {
         deleteDialogOpen = false
     }
 
-    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    // 批量导入：多选后按选择顺序逐本调用 importDocument（不并发）。复制/判重/登记与取消回收仍在
+    // LibraryStore 内部完成，所以中途取消只会丢掉「正在导入的那一本」的副本，不会留下半本书或孤儿文件。
+    var batchImportRunning by remember { mutableStateOf(false) }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris: List<Uri> ->
+        // 取消选择返回空列表：什么都不导入，也不提示。
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            store.importDocument(uri)
-                .onSuccess { outcome ->
-                    val book = outcome.book
-                    // task-70：重复导入（同 URI / 同内容）命中已有条目时提示「已在书架」并直接跳过去。
-                    if (outcome.alreadyInLibrary) {
-                        snackbarHostState.showSnackbar("已在书架：《" + book.title + "》")
-                        openReader(book, fromBookClick = false)
-                    } else {
-                        snackbarHostState.showSnackbar("已导入《" + book.title + "》")
-                        if (book.format == BookFormat.Pdf) openReader(book, fromBookClick = false)
+            batchImportRunning = true
+            val summary = try {
+                // 失败行要文件名：provider 的 DISPLAY_NAME 优先，查询统一放 IO。
+                val labels = withContext(Dispatchers.IO) { uris.map { importedFileLabel(context, it) } }
+                val items = ArrayList<BatchImportItem>(uris.size)
+                for (index in uris.indices) {
+                    val label = labels[index]
+                    // importDocument 正常以 Result 报错；provider 断开这类硬异常也按单本失败记账，
+                    // 不能让第 3 个文件把后面 5 个一起带走。协程取消例外，必须继续往上抛。
+                    val outcome = try {
+                        store.importDocument(uris[index])
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        items += BatchImportItem.Failed(label, error.message ?: "未知错误")
+                        continue
                     }
+                    items += outcome.fold(
+                        onSuccess = { imported ->
+                            // 新书与「已在书架」都可能还没有 checkpoint：顺手补一次，索引本身仍是异步的。
+                            requestIndexIfNeeded(imported.book)
+                            if (imported.alreadyInLibrary) {
+                                BatchImportItem.Duplicate(imported.book)
+                            } else {
+                                BatchImportItem.Added(imported.book)
+                            }
+                        },
+                        // 单本失败只记一条：importDocument 已在取消/失败路径回收副本，后续文件继续导入。
+                        onFailure = { throwable ->
+                            BatchImportItem.Failed(label, throwable.message ?: "未知错误")
+                        },
+                    )
                 }
-                .onFailure { throwable ->
-                    snackbarHostState.showSnackbar("导入失败：" + (throwable.message ?: "未知错误"))
-                }
+                summarizeBatchImport(items)
+            } finally {
+                batchImportRunning = false
+            }
+            // 只有「全部成功且新增恰好 1 本 PDF」才自动打开；批量导入不连续弹阅读器。
+            summary.autoOpenBook?.let { openReader(it, fromBookClick = false) }
+            summary.message()?.let { snackbarHostState.showSnackbar(it) }
         }
     }
     val launchImport: () -> Unit = {
-        importLauncher.launch(
-            (BookFormat.entries.filter { it.isReadable }.map { it.mime } +
-                listOf("application/octet-stream", "application/xhtml+xml", "application/xml", "text/xml", "text/x-markdown"))
-                .distinct()
-                .toTypedArray(),
-        )
+        // 导入进行中不再排第二个批次：顺序导入 + 单写者，重复进入只会让用户以为按钮没反应。
+        if (!batchImportRunning) {
+            importLauncher.launch(
+                (BookFormat.entries.filter { it.isReadable }.map { it.mime } +
+                    listOf("application/octet-stream", "application/xhtml+xml", "application/xml", "text/xml", "text/x-markdown"))
+                    .distinct()
+                    .toTypedArray(),
+            )
+        }
     }
-
     val confirmDelete: () -> Unit = confirm@{
         val ids = ShelfSelectionScope.retain(selectedIds, ShelfSelectionScope.idsOf(books))
         deleteDialogOpen = false
@@ -505,6 +668,27 @@ fun ParticleBookApp() {
     val reduceMotion = Motion.isReducedMotion(LocalContext.current)
 
     ParticleBookTheme(mode = themeMode) {
+        // 放在主题内：busy AlertDialog 与入口选择对话框才能用同一套 M3 配色。
+        val importHtmlDirectory = rememberHtmlDirectoryImporter(
+            store = store,
+            snackbarHostState = snackbarHostState,
+            onImported = { outcome ->
+                val book = outcome.book
+                if (outcome.alreadyInLibrary) {
+                    scope.launch {
+                        snackbarHostState.showSnackbar("已在书架：《" + book.title + "》")
+                        openReader(book, fromBookClick = false)
+                    }
+                } else {
+                    scope.launch {
+                        snackbarHostState.showSnackbar(
+                            "已导入《" + book.title + "》；文件夹资源已复制；仅显示正文与本地插图，CSS/字体不排版",
+                        )
+                    }
+                }
+            },
+        )
+
         Box(modifier = Modifier.fillMaxSize()) {
         val configuration = LocalConfiguration.current
         // 914×411dp 的手机横屏命中；竖屏、以及高度 ≥480dp 的平板横屏都不命中。
@@ -566,6 +750,7 @@ fun ParticleBookApp() {
                         selectedIds = emptySet()
                     },
                     onImportClick = launchImport,
+                    onImportHtmlDirectory = importHtmlDirectory,
                     onCrossBookSearch = { searchOpen = true },
                     onReadingStatsClick = { statsOpen = true },
                     onDownloadsClick = {
@@ -574,6 +759,7 @@ fun ParticleBookApp() {
                         pushRoute("downloads")
                     },
                     onRetry = { scope.launch { store.reload() } },
+                    filterState = libraryFilterState,
                     defaultSort = defaultSort,
                     progressEpoch = progressEpoch,
                 )
@@ -609,6 +795,8 @@ fun ParticleBookApp() {
                     onDefaultSortChange = { option ->
                         defaultSortName = option.name
                         preferences.defaultSort = option.name
+                        // 书架状态常驻外壳：改默认排序后立即生效，而不是等下次冷启动。
+                        libraryFilterState.sortState.value = option
                     },
                     onImportClick = launchImport,
                     onClearReadingRecords = {
@@ -897,6 +1085,8 @@ fun ParticleBookApp() {
                     scope.launch { store.setRating(detailBook.id, rating) }
                 },
                 onDismiss = closeDetail,
+                // 元数据编辑的写路径由书架数据源提供：返回 true 才算落盘，失败时详情页保留编辑态。
+                onSaveMetadata = libraryMetadataSaver(store),
             )
         }
 
@@ -1093,6 +1283,9 @@ private fun AppShell(
     onBookInfo: (() -> Unit)?,
     content: @Composable () -> Unit,
 ) {
+    // 横竖屏走两套完全不同的布局树：没有 SaveableStateHolder 时 content() 的 rememberSaveable
+    // 会随槽位消失，搜索/滚动/面板开关在旋转后回到默认值。排序与筛选已上提到 AppRoot，不依赖这里。
+    val contentStateHolder = rememberSaveableStateHolder()
     if (compactLandscape) {
         // 整个区域先避让右侧系统栏（横屏三键导航是右侧竖条）：顶栏 / FAB 都在这个 Row 里，
         // 这样 FAB 不会被导航条压住；insets 在这里被消费，子级不会重复加内边距。
@@ -1142,7 +1335,7 @@ private fun AppShell(
                         .fillMaxSize()
                         .padding(bottom = innerPadding.calculateBottomPadding()),
                 ) {
-                    content()
+                    contentStateHolder.SaveableStateProvider("app-shell-content") { content() }
                 }
             }
         }
@@ -1166,7 +1359,7 @@ private fun AppShell(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
                     ),
             ) {
-                content()
+                contentStateHolder.SaveableStateProvider("app-shell-content") { content() }
                 if (!selectionMode) {
                     NavCapsule(
                         tabIndex = tabIndex,

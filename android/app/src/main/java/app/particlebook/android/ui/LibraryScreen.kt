@@ -36,6 +36,8 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
@@ -49,8 +51,10 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material.icons.outlined.SelectAll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -61,6 +65,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -73,11 +78,14 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -97,15 +105,20 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.particlebook.android.data.ProgressSnapshot
+import app.particlebook.android.data.StableKey
 import app.particlebook.android.ui.cover.BookCover
 import app.particlebook.android.ui.data.Book
 import app.particlebook.android.ui.data.BookFormat
+import app.particlebook.android.ui.data.LibraryStore
 import app.particlebook.android.ui.data.ReadingProgress
 import app.particlebook.android.ui.shelf.ShelfList
 import app.particlebook.android.ui.shelf.ShelfSelectionScope
@@ -144,13 +157,159 @@ enum class FormatFilter(val bookFormat: BookFormat?) {
 }
 
 /**
+ * 阅读状态筛选（单项）。与 [FormatFilter] 同一层级：只决定「这本要不要显示」，不参与排序。
+ *
+ * 四个选项互斥，因此用单选 chip 而不是多选：书架同时要看「在读 + 已读完」是罕见诉求，
+ * 真需要时用搜索叠加即可，不必为此把筛选模型升成集合。
+ */
+internal enum class ReadStatusFilter(val label: String) {
+    All("全部"),
+    Unread("未读"),
+    Reading("在读"),
+    Finished("已读完"),
+}
+
+/** 单本书的阅读状态；由进度快照即时派生，不落库、不新增持久化字段。 */
+internal enum class ReadingStatus {
+    Unread,
+    Reading,
+    Finished,
+}
+
+/**
+ * 进度快照 → 书架阅读状态。
+ *
+ * 判定顺序是契约的一部分：**已读完优先于在读**。PDF/TXT 读到最后一页时 [ProgressSnapshot.hasProgress]
+ * 仍为真，若先判在读，读完的书永远不会进「已读完」。EPUB 的完成判定只看严格 1.0 的 bookFraction
+ * （[ProgressSnapshot.isFinished]），页码附近的 99% 不算读完，和阅读器 Hero 的口径一致。
+ * 注意 Hero 仍用 hasProgress() 挑书：只有 fraction 的旧行会计入「在读」，但不会成为继续阅读候选。
+ */
+internal fun readingStatusOf(snapshot: ProgressSnapshot?): ReadingStatus = when {
+    snapshot == null -> ReadingStatus.Unread
+    snapshot.isFinished() -> ReadingStatus.Finished
+    snapshot.hasProgress() -> ReadingStatus.Reading
+    // 旧行/坏行可能只有 bookFraction、没有 page/total：卡面已经显示「已读 50%」，
+    // 状态不能再落回未读；只对 EPUB 认这个兜底，非 EPUB 的 fraction 本来就不参与判定。
+    snapshot.isEpub() -> ReadingStatus.Reading
+    else -> ReadingStatus.Unread
+}
+
+/** 与三态筛选同源的「在读」计数；抽成纯函数，避免 Hero 统计再走一套判据。 */
+internal fun countReading(statuses: Collection<ReadingStatus>): Int =
+    statuses.count { it == ReadingStatus.Reading }
+
+/** 生效筛选的展示文案；空串表示没有任何筛选，调用点据此决定是否渲染 chip。 */
+internal fun activeFilterLabelFor(
+    formatFilter: FormatFilter,
+    readStatusFilter: ReadStatusFilter,
+): String = listOfNotNull(
+    formatFilter.takeIf { it != FormatFilter.All }?.let { "格式：" + it.label },
+    readStatusFilter.takeIf { it != ReadStatusFilter.All }?.let { "状态：" + it.label },
+).joinToString(" · ")
+
+/** 空态动作文案：只写这次点击真正会清掉的东西，避免「清除筛选」实际连关键词一起清。 */
+internal fun noMatchesMessageFor(query: String, filterActive: Boolean): String = when {
+    query.isNotBlank() && filterActive -> "换个关键词或筛选条件"
+    query.isNotBlank() -> "换个关键词"
+    else -> "换个筛选条件"
+}
+
+internal fun noMatchesActionLabelFor(query: String, filterActive: Boolean): String = when {
+    query.isNotBlank() && filterActive -> "清除筛选和关键词"
+    query.isNotBlank() -> "清除关键词"
+    else -> "清除筛选"
+}
+
+/** 搜索结果 / 筛选结果 / 全部书籍 的唯一文案源。 */
+internal fun resultsTitleFor(query: String, filterActive: Boolean): String = when {
+    query.isNotBlank() -> "搜索结果"
+    filterActive -> "筛选结果"
+    else -> "全部书籍"
+}
+
+/** 多选顶栏的「全选」读屏文案；必须带出当前结果数，否则读屏用户不知道会选多少本。 */
+internal fun selectAllLabelFor(count: Int, resultsFiltered: Boolean): String =
+    if (resultsFiltered) "全选当前结果，共${count}本" else "全选书架，共${count}本"
+
+/** 大标题的 N/M：有搜索或筛选时与当前结果同源，避免标题写全局、列表写筛选。 */
+internal data class ShelfHeadingCounts(val books: Int, val reading: Int)
+
+internal fun shelfHeadingCountsFor(
+    totalBooks: Int,
+    totalReading: Int,
+    visibleBooks: Int,
+    visibleReading: Int,
+    resultsFiltered: Boolean,
+): ShelfHeadingCounts = if (resultsFiltered) {
+    ShelfHeadingCounts(visibleBooks, visibleReading)
+} else {
+    ShelfHeadingCounts(totalBooks, totalReading)
+}
+
+/**
+ * 生效筛选条是否占位：多选态与空结果都不占，空结果由 NoMatches 自带清除入口。
+ * 搜索态不排除——筛选在搜索里仍生效，必须让用户看见当前条件。
+ */
+internal fun showFilterBarFor(
+    filterActive: Boolean,
+    selectionMode: Boolean,
+    visibleCount: Int,
+): Boolean = filterActive && !selectionMode && visibleCount > 0
+
+/**
+ * 枚举保存成 name：Bundle 只保证基础类型。
+ * 已保存的常量被改名/删除时必须回退到明确默认值，不能抛异常拖垮首帧组合。
+ */
+internal inline fun <reified T : Enum<T>> enumSaver(fallback: T): Saver<T, String> =
+    Saver(
+        save = { it.name },
+        restore = { name -> runCatching { enumValueOf<T>(name) }.getOrDefault(fallback) },
+    )
+
+/**
+ * 书架的排序与筛选状态。由 [LibraryScreen] 的宿主（AppRoot）持有，横竖屏两套布局树
+ * 切换时不会离开组合，因此筛选不会在旋转后回到默认值。
+ */
+@Stable
+internal class LibraryFilterState internal constructor(
+    val sortState: MutableState<LibrarySort>,
+    val formatFilterState: MutableState<FormatFilter>,
+    val readStatusFilterState: MutableState<ReadStatusFilter>,
+    val sortSheetOpenState: MutableState<Boolean>,
+)
+
+@Composable
+internal fun rememberLibraryFilterState(defaultSort: LibrarySort): LibraryFilterState {
+    val sort = rememberSaveable(stateSaver = enumSaver(defaultSort)) { mutableStateOf(defaultSort) }
+    val formatFilter = rememberSaveable(stateSaver = enumSaver(FormatFilter.All)) {
+        mutableStateOf(FormatFilter.All)
+    }
+    val readStatusFilter = rememberSaveable(stateSaver = enumSaver(ReadStatusFilter.All)) {
+        mutableStateOf(ReadStatusFilter.All)
+    }
+    // 面板开关不跨进程保存：冷启动不应自动弹出排序面板。
+    val sortSheetOpen = remember { mutableStateOf(false) }
+    return remember(sort, formatFilter, readStatusFilter, sortSheetOpen) {
+        LibraryFilterState(sort, formatFilter, readStatusFilter, sortSheetOpen)
+    }
+}
+
+/** 状态筛选是否接受某个状态；[ReadStatusFilter.All] 一律接受，其余只接受同名状态。 */
+internal fun ReadStatusFilter.accepts(status: ReadingStatus): Boolean = when (this) {
+    ReadStatusFilter.All -> true
+    ReadStatusFilter.Unread -> status == ReadingStatus.Unread
+    ReadStatusFilter.Reading -> status == ReadingStatus.Reading
+    ReadStatusFilter.Finished -> status == ReadingStatus.Finished
+}
+
+/**
  * 书架（2026 观感版，§17.2.1）：
  * 透明顶栏 + 34sp Serif 大标题 + 继续阅读 Hero + 最近添加横滑 + 2 列 3:4 网格。
  * 排序/筛选收进 ModalBottomSheet；多选/搜索沿用 v3.1 交互，底部导航在 AppRoot（悬浮胶囊）。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
-fun LibraryScreen(
+internal fun LibraryScreen(
     books: List<Book>,
     loading: Boolean,
     error: String?,
@@ -163,24 +322,29 @@ fun LibraryScreen(
     onExitSelection: () -> Unit,
     onStartSelectionMode: () -> Unit,
     onImportClick: () -> Unit,
+    // HTML 文件夹导入：目录选择和 HTML 入口由 AppRoot 的 importer 负责。
+    onImportHtmlDirectory: () -> Unit,
     // 跨书全文搜索：入口在「更多操作」菜单，页面由 AppRoot 承载（索引来自 search_documents）。
     onCrossBookSearch: () -> Unit,
     onRetry: () -> Unit,
     // 「更多操作」里的阅读统计 / 下载历史：页面都在 AppRoot，书架只负责发意图。
     onReadingStatsClick: () -> Unit = {},
     onDownloadsClick: () -> Unit = {},
+    // 排序/筛选状态由宿主持有：横竖屏切换时不会随布局树重建回到默认值。
+    filterState: LibraryFilterState,
+    // sheet 的「重置」回到设置里的默认排序，而不是硬编码最近阅读。
+    defaultSort: LibrarySort,
     modifier: Modifier = Modifier,
-    // 设置里的「默认排序」；书架自己仍可在排序 sheet 里临时改。
-    defaultSort: LibrarySort = LibrarySort.RecentRead,
     // 从阅读器返回时递增，用来重算 Hero 的「最近阅读」。
     progressEpoch: Int = 0,
 ) {
     val context = LocalContext.current
     var query by rememberSaveable { mutableStateOf("") }
     var searchActive by rememberSaveable { mutableStateOf(false) }
-    var sort by rememberSaveable { mutableStateOf(defaultSort) }
-    var formatFilter by rememberSaveable { mutableStateOf(FormatFilter.All) }
-    var sortSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var sort by filterState.sortState
+    var formatFilter by filterState.formatFilterState
+    var readStatusFilter by filterState.readStatusFilterState
+    var sortSheetOpen by filterState.sortSheetOpenState
     var formatDialogOpen by rememberSaveable { mutableStateOf(false) }
 
     val configuration = LocalConfiguration.current
@@ -207,8 +371,31 @@ fun LibraryScreen(
         if (searchActive) focusRequester.requestFocus()
     }
 
-    val visible = remember(books, query, sort, formatFilter) {
-        filterBooks(books = books, query = query, sort = sort, filter = formatFilter)
+    // 阅读状态直接读书架已在用的进度快照（ReadingProgress.snapshots 的 value），不另建全局流：
+    // 阅读器写入后经 progressEpoch 回到这里，与 Hero / 「N 本在读」同一份观察源。
+    // 「全部」状态下不需要任何状态映射：省掉每次进度 tick 的整表重建，也避免 visible 因 map 变化重排。
+    val readStatuses = remember(books, progressEpoch, readStatusFilter) {
+        if (readStatusFilter == ReadStatusFilter.All) {
+            emptyMap()
+        } else {
+            books.associate { book -> book.id to readingStatusOf(ReadingProgress.snapshot(book.id)) }
+        }
+    }
+    // 「最近阅读」按进度的 updatedAt 排；放在这里与 Hero 共用同一个进度源。
+    // 未读没有时间戳，由 filterBooks 统一按 0 处理并沉底。
+    val readTimes = remember(books, progressEpoch) {
+        books.associate { book -> book.id to ReadingProgress.lastReadAt(context, book.id) }
+    }
+    val visible = remember(books, query, sort, formatFilter, readStatusFilter, readStatuses, readTimes) {
+        filterBooks(
+            books = books,
+            query = query,
+            sort = sort,
+            filter = formatFilter,
+            readStatuses = readStatuses,
+            statusFilter = readStatusFilter,
+            readTimes = readTimes,
+        )
     }
     val visibleIds = remember(visible) { ShelfSelectionScope.idsOf(visible) }
     LaunchedEffect(selectionMode, selectedIds, visibleIds) {
@@ -217,18 +404,13 @@ fun LibraryScreen(
             if (retained != selectedIds) onReplaceSelection(retained)
         }
     }
-    val filterActive = formatFilter != FormatFilter.All
+    val filterActive = formatFilter != FormatFilter.All || readStatusFilter != ReadStatusFilter.All
+    // 生效筛选的展示文案：只拼已启用的项；两项都没启用时为空串（此时不显示 chip）。
+    // 不能写成「格式：X · 状态：全部」——没筛的维度不该出现，否则用户会以为被筛过。
+    val activeFilterLabel = activeFilterLabelFor(formatFilter, readStatusFilter)
     val resultsFiltered = query.isNotBlank() || filterActive
-    val resultsTitle = when {
-        query.isNotBlank() -> "搜索结果"
-        filterActive -> "筛选结果"
-        else -> "全部书籍"
-    }
-    val selectAllLabel = if (resultsFiltered) {
-        "全选当前结果，共${visibleIds.size}本"
-    } else {
-        "全选书架，共${visibleIds.size}本"
-    }
+    val resultsTitle = resultsTitleFor(query, filterActive)
+    val selectAllLabel = selectAllLabelFor(visibleIds.size, resultsFiltered)
 
     // Hero：有进度的书里挑最近读过的（last_read_<id>）；老数据没有时间戳时取第一本有进度的。
     val heroBook = remember(books, progressEpoch) {
@@ -236,15 +418,36 @@ fun LibraryScreen(
             .maxByOrNull { ReadingProgress.lastReadAt(context, it.id) }
             ?: books.firstOrNull { ReadingProgress.hasProgress(context, it.id) }
     }
-    val showHero = heroBook != null && !selectionMode
+    // 筛选/搜索态下 Hero 也必须让位：否则选“未读”时顶部仍推荐一本在读/已读完的书，与结果自相矛盾。
+    val showHero = heroBook != null && !selectionMode && !resultsFiltered
+    // 标题的「M 本在读」必须与三态筛选共用同一判定：hasProgress() 对已读完的 PDF/TXT 仍为 true，
+    // 直接拿它计数会出现「M 本在读」与「已读完」筛选同时命中同一本书的自相矛盾。
     val readingCount = remember(books, progressEpoch) {
-        books.count { ReadingProgress.hasProgress(context, it.id) }
+        countReading(books.map { readingStatusOf(ReadingProgress.snapshot(it.id)) })
     }
-    val recentBooks = remember(visible) {
-        visible.sortedWith(
-            compareByDescending<Book> { it.addedAt ?: "" }.thenByDescending { it.id },
-        ).take(8)
+    // D3.2：有搜索/筛选时 N/M 必须与当前结果同源；否则大标题写全局 18/7，
+    // 下方却只列 10 本未读，读屏用户和视觉用户都会以为筛选没生效。
+    val visibleReadingCount = remember(visible, progressEpoch, resultsFiltered) {
+        if (resultsFiltered) {
+            countReading(visible.map { readingStatusOf(ReadingProgress.snapshot(it.id)) })
+        } else {
+            readingCount
+        }
     }
+    val headingCounts = shelfHeadingCountsFor(
+        totalBooks = books.size,
+        totalReading = readingCount,
+        visibleBooks = visible.size,
+        visibleReading = visibleReadingCount,
+        resultsFiltered = resultsFiltered,
+    )
+    val showFilterBar = showFilterBarFor(
+        filterActive = filterActive,
+        selectionMode = selectionMode,
+        visibleCount = visible.size,
+    )
+    val recentBooks = remember(visible) { recentAddedBooks(visible) }
+    val showRecent = showRecentSection(recentBooks.size, resultsFiltered)
 
     // D1：滚动位置记忆。两套布局各存一份（竖屏网格的 item 结构与横屏列表不同，不能共用索引）。
     val gridState: LazyGridState = rememberLazyGridState()
@@ -295,6 +498,29 @@ fun LibraryScreen(
         }
     }
 
+    // 筛选变化后回到列表顶部：过滤可能把当前 index 变得越界，且用户刚改了条件，继续停在旧位置没有意义。
+    // 首帧不滚动（key 与初始值相同），避免覆盖上面的滚动位置恢复；restoring 期间也跳过。
+    var lastShelfFilterKey by remember {
+        mutableStateOf(formatFilter.name + "|" + readStatusFilter.name)
+    }
+    LaunchedEffect(formatFilter, readStatusFilter) {
+        val key = formatFilter.name + "|" + readStatusFilter.name
+        if (key == lastShelfFilterKey) return@LaunchedEffect
+        if (restoring) return@LaunchedEffect
+        lastShelfFilterKey = key
+        // 两套布局各有一份滚动记忆；筛选改变后旧 index 已无意义，必须一起清零，
+        // 否则横屏 30 行 → 竖屏筛选 → 再转横屏会恢复到越界位置。
+        ShelfScrollMemory.listIndex = 0
+        ShelfScrollMemory.listOffset = 0
+        ShelfScrollMemory.gridIndex = 0
+        ShelfScrollMemory.gridOffset = 0
+        if (compactLandscape) {
+            listState.scrollToItem(0)
+        } else {
+            gridState.scrollToItem(0)
+        }
+    }
+
     // 顶栏滚动状态：>24dp 后容器变 surface@86% 并淡入 16sp 标题（§17.2.1）。
     val scrolled = remember { derivedStateOf { gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 24 } }
 
@@ -314,52 +540,91 @@ fun LibraryScreen(
         containerColor = Color.Transparent,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            when {
-                selectionMode -> ContextualTopBar(
-                    selectedCount = selectedIds.size,
-                    onClose = onExitSelection,
-                    onSelectAll = { onReplaceSelection(visibleIds) },
-                    selectAllLabel = selectAllLabel,
-                    selectAllEnabled = visibleIds.isNotEmpty(),
-                )
+            Column {
+                when {
+                    selectionMode -> ContextualTopBar(
+                        selectedCount = selectedIds.size,
+                        onClose = onExitSelection,
+                        onSelectAll = { onReplaceSelection(visibleIds) },
+                        selectAllLabel = selectAllLabel,
+                        selectAllEnabled = visibleIds.isNotEmpty(),
+                    )
 
-                searchActive -> SearchTopBar(
-                    query = query,
-                    onQueryChange = { query = it },
-                    onClose = {
-                        searchActive = false
-                        query = ""
-                    },
-                    focusRequester = focusRequester,
-                    onSearch = { keyboard?.hide() },
-                )
+                    searchActive -> SearchTopBar(
+                        query = query,
+                        onQueryChange = { query = it },
+                        onClose = {
+                            searchActive = false
+                            query = ""
+                        },
+                        focusRequester = focusRequester,
+                        onSearch = { keyboard?.hide() },
+                    )
 
-                compactLandscape -> TopAppBar(
-                    // 横屏高度有限：单行 64dp 顶栏，不折叠（spec §2.1.8 / A2）。
-                    title = { Text("书架", style = MaterialTheme.typography.titleLarge) },
-                    actions = {
-                        LibraryTopBarActions(
-                            onSearchClick = { searchActive = true },
-                            onStartSelectionMode = onStartSelectionMode,
-                            onRetry = onRetry,
-                            onImportClick = onImportClick,
-                            onCrossBookSearch = onCrossBookSearch,
-                            onReadingStatsClick = onReadingStatsClick,
-                            onDownloadsClick = onDownloadsClick,
+                    compactLandscape -> TopAppBar(
+                        // 横屏高度有限：单行 64dp 顶栏，不折叠（spec §2.1.8 / A2）。
+                        // 显式使用同色，保证筛选条与顶栏之间没有色阶接缝。
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                        ),
+                        title = { Text("书架", style = MaterialTheme.typography.titleLarge) },
+                        actions = {
+                            LibraryTopBarActions(
+                                onSearchClick = { searchActive = true },
+                                onStartSelectionMode = onStartSelectionMode,
+                                onRetry = onRetry,
+                                onImportClick = onImportClick,
+                                onImportHtmlDirectory = onImportHtmlDirectory,
+                                onCrossBookSearch = onCrossBookSearch,
+                                onReadingStatsClick = onReadingStatsClick,
+                                onDownloadsClick = onDownloadsClick,
+                                onFilterClick = { sortSheetOpen = true },
+                            )
+                        },
+                    )
+
+                    else -> ShelfTopBar(
+                        collapsed = scrolled.value,
+                        onFilterClick = { sortSheetOpen = true },
+                        onSearchClick = { searchActive = true },
+                        onStartSelectionMode = onStartSelectionMode,
+                        onRetry = onRetry,
+                        onImportClick = onImportClick,
+                        onImportHtmlDirectory = onImportHtmlDirectory,
+                        onCrossBookSearch = onCrossBookSearch,
+                        onReadingStatsClick = onReadingStatsClick,
+                        onDownloadsClick = onDownloadsClick,
+                    )
+                }
+                // D6.5：三态（竖屏 / 搜索 / 横屏）共用一条固定筛选条，不再埋进网格或段头。
+                // 放 topBar 槽尾部：不随滚动移动，innerPadding 自动让内容从条下开始。
+                if (showFilterBar) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(
+                                when {
+                                    // 搜索栏是不透明 surface，筛选条必须同色，不能沿用滚动后的 0.86 半透明，
+                                    // 否则会在搜索栏与渐变之间出现第三条色阶。
+                                    searchActive -> MaterialTheme.colorScheme.surface
+                                    compactLandscape -> MaterialTheme.colorScheme.surface
+                                    scrolled.value -> MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)
+                                    else -> Color.Transparent
+                                },
+                            )
+                            .padding(horizontal = Spacing.screen),
+                    ) {
+                        FilterActiveChip(
+                            label = activeFilterLabel,
+                            onEdit = { sortSheetOpen = true },
+                            onClear = {
+                                formatFilter = FormatFilter.All
+                                readStatusFilter = ReadStatusFilter.All
+                            },
+                            compact = compactLandscape,
                         )
-                    },
-                )
-
-                else -> ShelfTopBar(
-                    collapsed = scrolled.value,
-                    onSearchClick = { searchActive = true },
-                    onStartSelectionMode = onStartSelectionMode,
-                    onRetry = onRetry,
-                    onImportClick = onImportClick,
-                    onCrossBookSearch = onCrossBookSearch,
-                    onReadingStatsClick = onReadingStatsClick,
-                    onDownloadsClick = onDownloadsClick,
-                )
+                    }
+                }
             }
         },
     ) { innerPadding ->
@@ -384,22 +649,21 @@ fun LibraryScreen(
                     onClear = {
                         query = ""
                         formatFilter = FormatFilter.All
+                        readStatusFilter = ReadStatusFilter.All
                     },
+                    actionLabel = noMatchesActionLabelFor(query, filterActive),
+                    message = noMatchesMessageFor(query, filterActive),
                 )
 
                 compactLandscape -> ShelfList(
                     books = visible,
                     headerTitle = resultsTitle,
                     headerCount = visible.size,
-                    filterLabel = if (filterActive) formatFilter.label else null,
                     selectionMode = selectionMode,
                     selectedIds = selectedIds,
                     onOpenBook = onOpenBook,
                     onEnterSelection = onEnterSelection,
                     onToggleSelection = onToggleSelection,
-                    onSortClick = { sortSheetOpen = true },
-                    onEditFilter = { sortSheetOpen = true },
-                    onClearFilter = { formatFilter = FormatFilter.All },
                     state = listState,
                 )
 
@@ -407,7 +671,7 @@ fun LibraryScreen(
                     // 「全部书籍」段头在网格里的下标（用于「全部 →」跳转）。
                     val allBooksHeaderIndex = 1 +
                         (if (showHero) 1 else 0) +
-                        (if (recentBooks.isNotEmpty()) 2 else 0)
+                        (if (showRecent) 2 else 0)
                     LazyVerticalGrid(
                         columns = gridColumns,
                         state = gridState,
@@ -421,11 +685,14 @@ fun LibraryScreen(
                         horizontalArrangement = Arrangement.spacedBy(Spacing.gridColumn),
                         verticalArrangement = Arrangement.spacedBy(Spacing.md),
                     ) {
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            ShelfTitleBlock(bookCount = books.size, readingCount = readingCount)
+                        item(key = "shelf-title", span = { GridItemSpan(maxLineSpan) }) {
+                            ShelfTitleBlock(
+                                bookCount = headingCounts.books,
+                                readingCount = headingCounts.reading,
+                            )
                         }
                         if (showHero) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
+                            item(key = "shelf-hero", span = { GridItemSpan(maxLineSpan) }) {
                                 ShelfHeroCard(
                                     book = heroBook,
                                     onOpen = { onOpenBook(heroBook) },
@@ -433,8 +700,8 @@ fun LibraryScreen(
                                 )
                             }
                         }
-                        if (recentBooks.isNotEmpty()) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
+                        if (showRecent) {
+                            item(key = "recent-header", span = { GridItemSpan(maxLineSpan) }) {
                                 SectionHeader(
                                     title = "最近添加",
                                     actionLabel = "全部",
@@ -445,7 +712,7 @@ fun LibraryScreen(
                                     },
                                 )
                             }
-                            item(span = { GridItemSpan(maxLineSpan) }) {
+                            item(key = "recent-row", span = { GridItemSpan(maxLineSpan) }) {
                                 RecentBookRow(
                                     books = recentBooks,
                                     selectionMode = selectionMode,
@@ -456,7 +723,7 @@ fun LibraryScreen(
                                 )
                             }
                         }
-                        item(span = { GridItemSpan(maxLineSpan) }) {
+                        item(key = "all-books-header", span = { GridItemSpan(maxLineSpan) }) {
                             SectionHeader(
                                 title = if (resultsFiltered) {
                                     resultsTitle + " · " + visible.size + " 本"
@@ -465,15 +732,6 @@ fun LibraryScreen(
                                 },
                                 modifier = Modifier.padding(top = Spacing.xs),
                             )
-                        }
-                        if (filterActive) {
-                            item(span = { GridItemSpan(maxLineSpan) }) {
-                                FilterActiveChip(
-                                    label = "格式：" + formatFilter.label,
-                                    onEdit = { sortSheetOpen = true },
-                                    onClear = { formatFilter = FormatFilter.All },
-                                )
-                            }
                         }
                         gridItemsIndexed(visible, key = { _, book -> book.id }) { index, book ->
                             StaggeredAppear(index = index) {
@@ -523,47 +781,55 @@ fun LibraryScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = Spacing.screen, vertical = Spacing.xs),
                 )
-                LibrarySort.entries.forEach { option ->
-                    val checked = sort == option
-                    // 选中态用 secondaryContainer / onSecondaryContainer：容器与内容色成对，
-                    // 不靠「文字变色」这种单通道暗示；RadioButton 只承担控件语义。
-                    Surface(
-                        color = if (checked) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            Color.Transparent
-                        },
-                        contentColor = if (checked) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = Spacing.xs)
-                            .clickable { sort = option },
-                    ) {
-                        ListItem(
-                            headlineContent = {
-                                Text(
-                                    text = option.label,
-                                    // ListItem 默认文字色来自 ColorScheme（不透传 Surface.contentColor），
-                                    // 因此选中态显式给配对角色色。
-                                    color = if (checked) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                )
+                Column(Modifier.selectableGroup()) {
+                    LibrarySort.entries.forEach { option ->
+                        val checked = sort == option
+                        // 选中态用 secondaryContainer / onSecondaryContainer：容器与内容色成对，
+                        // 不靠「文字变色」这种单通道暗示；RadioButton 只承担控件语义。
+                        Surface(
+                            color = if (checked) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                Color.Transparent
                             },
-                            leadingContent = {
-                                RadioButton(
+                            contentColor = if (checked) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Spacing.xs)
+                                .selectable(
                                     selected = checked,
-                                    onClick = null,
-                                )
-                            },
-                        )
+                                    role = Role.RadioButton,
+                                    onClick = { sort = option },
+                                ),
+                        ) {
+                            ListItem(
+                                headlineContent = {
+                                    Text(
+                                        text = option.label,
+                                        // ListItem 默认文字色来自 ColorScheme（不透传 Surface.contentColor），
+                                        // 因此选中态显式给配对角色色。
+                                        color = if (checked) {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                    )
+                                },
+                                leadingContent = {
+                                    RadioButton(
+                                        selected = checked,
+                                        onClick = null,
+                                        // 选中态由父行 Role.RadioButton 暴露；装饰按钮不再单独停靠。
+                                        modifier = Modifier.clearAndSetSemantics { },
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
                 Text(
@@ -574,7 +840,9 @@ fun LibraryScreen(
                 )
                 // 格式项已有 5 个：窄屏 + 大字号时横向放不下，用 FlowRow 换行而不是压缩 chip。
                 FlowRow(
-                    modifier = Modifier.padding(horizontal = Spacing.screen),
+                    modifier = Modifier
+                        .padding(horizontal = Spacing.screen)
+                        .selectableGroup(),
                     horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
                     verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                 ) {
@@ -583,6 +851,35 @@ fun LibraryScreen(
                             selected = formatFilter == option,
                             onClick = { formatFilter = option },
                             label = { Text(option.label) },
+                            modifier = Modifier.semantics {
+                                contentDescription = "格式：" + option.label
+                            },
+                        )
+                    }
+                }
+                Text(
+                    text = "阅读状态",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = Spacing.screen, vertical = Spacing.xs),
+                )
+                // 四个状态互斥，与格式组同一套 FlowRow + FilterChip 几何：窄屏/大字号自动换行，
+                // 不压缩 chip 的 32dp 高度，也不额外叠触控目标。
+                FlowRow(
+                    modifier = Modifier
+                        .padding(horizontal = Spacing.screen)
+                        .selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    ReadStatusFilter.entries.forEach { option ->
+                        FilterChip(
+                            selected = readStatusFilter == option,
+                            onClick = { readStatusFilter = option },
+                            label = { Text(option.label) },
+                            modifier = Modifier.semantics {
+                                contentDescription = "状态：" + option.label
+                            },
                         )
                     }
                 }
@@ -596,8 +893,9 @@ fun LibraryScreen(
                 ) {
                     TextButton(
                         onClick = {
-                            sort = LibrarySort.RecentRead
+                            sort = defaultSort
                             formatFilter = FormatFilter.All
+                            readStatusFilter = ReadStatusFilter.All
                         },
                     ) { Text("重置") }
                     Spacer(Modifier.width(Spacing.xs))
@@ -686,13 +984,19 @@ private fun ShelfHeroCard(
     onOpen: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val context = LocalContext.current
-    val fraction = ReadingProgress.fraction(context, book.id) ?: 0f
-    val percentLabel = ReadingProgress.percentLabel(context, book.id) ?: ""
-    // R4: 读完（≥99%）换文案；Hero 只显示主标题（全角括号/冒号之前），完整书名留给详情与阅读器。
-    val finished = fraction >= 0.99f
+    val progress by bookProgressState(book.id)
+    val fraction = progress?.fraction() ?: 0f
+    val percentLabel = progress?.percentLabel() ?: ""
+    // 完成态由已订阅的同一快照决定；稳定 Book 参数不会挡住进度刷新。
+    val finished = progress?.isFinished() == true
     val chipLabel = if (finished) "已读完" else "继续阅读"
-    val progressText = if (finished) "已读完" else percentLabel
+    val progressText = when {
+        finished -> "已读完"
+        percentLabel.isNotBlank() -> percentLabel
+        book.format == BookFormat.Epub && progress?.hasProgress() == true -> "阅读中"
+        else -> ""
+    }
+    val actionLabel = if (finished) "重新阅读" else "继续阅读"
     val ctaLabel = if (finished) "重新阅读" else "继续阅读 →"
     val heroTitle = mainTitleOf(book.title)
     val shape = MaterialTheme.shapes.extraLarge
@@ -716,7 +1020,8 @@ private fun ShelfHeroCard(
             .floatingShadow(shape)
             .clickable(onClick = onOpen)
             .semantics(mergeDescendants = true) {
-                contentDescription = "继续阅读《" + book.title + "》，" + percentLabel + "，打开"
+                contentDescription = actionLabel + "《" + book.title + "》，" +
+                    progressText.ifBlank { "未读" } + "，打开"
             },
     ) {
         // 模糊封面底（真实封面 / 程序化渐变都会作为底图）。
@@ -845,9 +1150,9 @@ private fun RecentBookRow(
     val largeFont = LocalDensity.current.fontScale >= 1.3f
     val coverShape = MaterialTheme.shapes.large
     val haptics = LocalHapticFeedback.current
-    val context = LocalContext.current
     LazyRow(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
         lazyItems(books, key = { it.id }) { book ->
+            val progress by bookProgressState(book.id)
             val selected = book.id in selectedIds
             Column(
                 Modifier
@@ -863,7 +1168,7 @@ private fun RecentBookRow(
                     )
                     .semantics(mergeDescendants = true) {
                         contentDescription = book.a11yLabel(
-                            ReadingProgress.percentLabel(context, book.id) ?: "未读",
+                            progress?.percentLabel() ?: "未读",
                             selectionMode,
                             selected,
                         )
@@ -906,10 +1211,12 @@ private fun RecentBookRow(
 @Composable
 private fun ShelfTopBar(
     collapsed: Boolean,
+    onFilterClick: () -> Unit,
     onSearchClick: () -> Unit,
     onStartSelectionMode: () -> Unit,
     onRetry: () -> Unit,
     onImportClick: () -> Unit,
+    onImportHtmlDirectory: () -> Unit,
     onCrossBookSearch: () -> Unit,
     onReadingStatsClick: () -> Unit,
     onDownloadsClick: () -> Unit,
@@ -929,15 +1236,20 @@ private fun ShelfTopBar(
             Text(
                 text = "书架",
                 style = AppType.topBarTitle,
-                modifier = Modifier.alpha(titleAlpha),
+                modifier = Modifier
+                    .alpha(titleAlpha)
+                    // 未收起时内容区已有可读大标题；透明标题不能再留一个屏幕外的同名停靠点。
+                    .then(if (collapsed) Modifier else Modifier.clearAndSetSemantics { }),
             )
         },
         actions = {
             LibraryTopBarActions(
+                onFilterClick = onFilterClick,
                 onSearchClick = onSearchClick,
                 onStartSelectionMode = onStartSelectionMode,
                 onRetry = onRetry,
                 onImportClick = onImportClick,
+                onImportHtmlDirectory = onImportHtmlDirectory,
                 onCrossBookSearch = onCrossBookSearch,
                 onReadingStatsClick = onReadingStatsClick,
                 onDownloadsClick = onDownloadsClick,
@@ -1042,19 +1354,31 @@ internal fun FilterActiveChip(
     onEdit: () -> Unit,
     onClear: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(bottom = Spacing.xs),
+            .padding(bottom = if (compact) Spacing.xxs else Spacing.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FilterChip(
-            selected = true,
+        // AssistChip 读作「格式：EPUB，按钮」，不会像 selected FilterChip 那样被读成复选框。
+        // 大字号下长文案（格式 + 状态）必须换行并让出宽度，否则会把固定 48dp 的清除按钮挤掉；
+        // 横屏可视高度只有 300dp 出头，compact 强制单行并减小底距。
+        AssistChip(
             onClick = onEdit,
-            label = { Text(label) },
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .minimumInteractiveComponentSize()
+                .semantics { liveRegion = LiveRegionMode.Polite },
+            label = {
+                Text(
+                    label,
+                    maxLines = if (compact) 1 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
             leadingIcon = {
-                // 装饰：chip 文案本身已说明「格式：EPUB」这类生效条件。
                 Icon(Icons.Filled.Check, contentDescription = null)
             },
         )
@@ -1067,18 +1391,23 @@ internal fun FilterActiveChip(
     }
 }
 
-/** 顶栏右侧两个动作（搜索 / 更多）；竖屏透明顶栏与横屏 64dp TopAppBar 共用。 */
+/** 顶栏动作：排序/筛选、搜索、更多；竖屏透明顶栏与横屏 64dp TopAppBar 共用。 */
 @Composable
 private fun LibraryTopBarActions(
     onSearchClick: () -> Unit,
     onStartSelectionMode: () -> Unit,
     onRetry: () -> Unit,
     onImportClick: () -> Unit,
+    onImportHtmlDirectory: () -> Unit,
     onCrossBookSearch: () -> Unit,
     onReadingStatsClick: () -> Unit,
     onDownloadsClick: () -> Unit,
+    onFilterClick: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    IconButton(onClick = onFilterClick) {
+        Icon(Icons.Outlined.Sort, contentDescription = "排序与筛选")
+    }
     IconButton(onClick = onSearchClick) {
         Icon(Icons.Outlined.Search, contentDescription = "搜索")
     }
@@ -1095,6 +1424,13 @@ private fun LibraryTopBarActions(
                 onClick = {
                     menuOpen = false
                     onImportClick()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("导入 HTML 文件夹…") },
+                onClick = {
+                    menuOpen = false
+                    onImportHtmlDirectory()
                 },
             )
             DropdownMenuItem(
@@ -1137,16 +1473,56 @@ private fun LibraryTopBarActions(
 }
 
 /**
+ * 「最近添加」段是否可见：有候选，且当前不是搜索/筛选结果态。
+ *
+ * 段头、RecentBookRow、allBooksHeaderIndex 的 `+2` 偏移必须共用这个判断；
+ * 否则隐藏段头后「全部 →」仍会多跳两项。
+ */
+internal fun showRecentSection(recentCount: Int, resultsFiltered: Boolean): Boolean =
+    recentCount > 0 && !resultsFiltered
+
+/** 「最近添加」横滑最多展示的本书。 */
+internal const val RECENT_ADDED_LIMIT = 8
+
+/**
+ * 「最近添加」横滑的候选：按 [Book.addedAt] 的真实时间降序、同时间 id 降序，最多 [limit] 本。
+ *
+ * 与 [filterBooks] 的 AddedAt 分支共用 [StableKey.parseEpochMillis]，不能直接比原始字符串：
+ * 索引里的 addedAt 既可能是 ISO、也可能是 epoch 毫秒（旧索引 / 夹具），字典序会把
+ * `999999999999`（2001 年）排到 `2026-…` 前面。空 / 非法值按 0 处理，再由 id 兜底。
+ *
+ * internal 而非 private：横滑行是用户可见语义，单测直接打真实实现（见 LibrarySortTest）。
+ */
+internal fun recentAddedBooks(
+    books: List<Book>,
+    limit: Int = RECENT_ADDED_LIMIT,
+): List<Book> = books
+    .sortedWith(
+        compareByDescending<Book> { StableKey.parseEpochMillis(it.addedAt) }
+            .thenByDescending { it.id },
+    )
+    .take(limit.coerceAtLeast(0))
+
+/**
  * 过滤 + 排序；空查询返回全部。
  *
- * internal 而非 private：评分排序是有用户可见语义的纯逻辑，单测直接打真实实现
- * （见 LibrarySortRatingTest），不再靠测试内复制排序契约。
+ * internal 而非 private：评分排序与阅读状态筛选都是有用户可见语义的纯逻辑，单测直接打真实实现
+ * （见 LibrarySortRatingTest / LibraryReadStatusTest），不再靠测试内复制契约。
+ *
+ * 过滤顺序：格式 → 查询 → 阅读状态，逐层收窄，互不覆盖；最后统一排序。
+ * [readStatuses] / [statusFilter] 有默认值，旧的四参调用行为完全不变（全部状态）。
+ * 未知 bookId（进度快照还没到、刚导入）按 [ReadingStatus.Unread]，与「没有进度的书」同一档。
+ * [readTimes] 是「最近阅读」的 bookId → 最近一次进度时间；未读缺省 0，统一沉底。
+ * 查询同时匹配书名、作者、身份 tags 与用户标签 [Book.userTags]。
  */
 internal fun filterBooks(
     books: List<Book>,
     query: String,
     sort: LibrarySort,
     filter: FormatFilter,
+    readStatuses: Map<Long, ReadingStatus> = emptyMap(),
+    statusFilter: ReadStatusFilter = ReadStatusFilter.All,
+    readTimes: Map<Long, Long> = emptyMap(),
 ): List<Book> {
     val keyword = query.trim().lowercase()
     val filtered = books.filter { book ->
@@ -1155,11 +1531,21 @@ internal fun filterBooks(
         val queryOk = keyword.isEmpty() ||
             book.title.lowercase().contains(keyword) ||
             book.authorLabel.lowercase().contains(keyword) ||
-            book.tags.any { it.lowercase().contains(keyword) }
-        formatOk && queryOk
+            book.tags.any { it.lowercase().contains(keyword) } ||
+            // 用户标签是用户自己写的分类（详情页可编辑），必须能搜到；否则「加了标签却搜不到」
+            // 比没有标签更让人困惑。身份 tags 与 userTags 是两个字段，命中任一个都算。
+            book.userTags.any { it.lowercase().contains(keyword) }
+        val statusOk = statusFilter.accepts(readStatuses[book.id] ?: ReadingStatus.Unread)
+        formatOk && queryOk && statusOk
     }
     return when (sort) {
-        LibrarySort.RecentRead, LibrarySort.AddedAt -> filtered.sortedByDescending { it.id }
+        LibrarySort.RecentRead -> filtered.sortedWith(
+            compareByDescending<Book> { readTimes[it.id] ?: 0L }.thenByDescending { it.id },
+        )
+        // addedAt 兼容 epoch 与 ISO（StableKey 已处理两种）；空/非法值按 0 处理，再按 id 稳定兜底。
+        LibrarySort.AddedAt -> filtered.sortedWith(
+            compareByDescending<Book> { StableKey.parseEpochMillis(it.addedAt) }.thenByDescending { it.id },
+        )
         LibrarySort.Title -> filtered.sortedBy { it.title }
         LibrarySort.Author -> filtered.sortedBy { it.authorLabel }
         // 评分：5 星在前，未评分（null）沉底；同分按 id 倒序，保证列表稳定不抖。
@@ -1168,6 +1554,19 @@ internal fun filterBooks(
         )
     }
 }
+
+/**
+ * 详情页「保存元数据」的接线点：把书架数据源的写路径包成 [BookMetadataSaver]。
+ *
+ * 详情弹层由宿主渲染（书架多选底栏的「书籍信息」→ AppRoot 的 detailBookId），所以宿主接线只有一行：
+ * BookDetailSheet(..., onSaveMetadata = libraryMetadataSaver(store))。
+ * 语义固定在这里而不是散在 UI 里：返回 true ⇔ [LibraryStore.updateMetadata] 已把索引落盘；
+ * 返回 null（未知 id / 空书名 / 写盘失败）一律按失败上报，详情页据此保留编辑态。
+ */
+internal fun libraryMetadataSaver(store: LibraryStore): BookMetadataSaver =
+    { bookId, edit ->
+        store.updateMetadata(bookId, edit.title, edit.author, edit.userTags) != null
+    }
 
 /**
  * 书架滚动位置记忆（进程级）。

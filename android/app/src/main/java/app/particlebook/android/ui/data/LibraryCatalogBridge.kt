@@ -22,7 +22,8 @@ object LibraryCatalogBridge {
     ): List<BookRow> = books.map { book ->
         BookRow(
             id = book.id,
-            stableKey = StableKey.stableKeyFor(book.id, book.tags),
+            // 身份在创建时固化；null 说明调用方漏了 pin，必须 fail-fast，不能按 tags 重猜。
+            stableKey = book.identityKey,
             legacyId = book.id.takeIf { it > 0 },
             title = book.title,
             sortTitle = book.title.trim().lowercase(Locale.ROOT),

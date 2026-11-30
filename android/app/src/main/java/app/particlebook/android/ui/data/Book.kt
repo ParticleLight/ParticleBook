@@ -1,5 +1,6 @@
 package app.particlebook.android.ui.data
 
+import app.particlebook.android.data.StableKey
 import org.json.JSONObject
 import java.util.Locale
 
@@ -67,9 +68,43 @@ data class Book(
      * 写入侧由 [LibraryStore.setRating] 负责 clamp。
      */
     val rating: Int? = null,
+    /**
+     * 创建时固化的身份键；[copy] 默认原样保留，不再按 tags 重算。
+     *
+     * 新对象在构造时派生一次；旧 JSON 缺字段/脏字段时由 decode 显式置 null，等待
+     * [withPinnedIdentity] 或加载阶段 pin。非 null 值必须已 canonical trim；空串、字符串 "null"
+     * 或带外围空白的值直接拒绝，null 保留为未 pin 暂态。
+     */
+    val stableKey: String? = StableKey.stableKeyFor(id, tags),
+    /**
+     * 用户标签（详情页可编辑），与 [tags] 严格分开。
+     *
+     * [tags] 是身份/去重/来源标记（SAF URI、内容指纹、zlib book id），参与 stableKey 计算；
+     * userTags 只是用户自己的分类，**不参与身份**，也不参与导入去重。两者混在一起会让
+     * 「给书加个标签」变成「换一个身份」——stableKey 变化后被当成另一本书。
+     *
+     * 已经是规范化形态（trim、非空、去重、保留首次出现顺序）；写入侧 [LibraryStore.updateMetadata]
+     * 与解码侧都过同一个 [normalizeUserTags]，历史脏值不会原样回到界面。
+     */
+    val userTags: List<String> = emptyList(),
 ) {
+    init {
+        // 公开构造与 copy 都走这里，防止空哨兵或非 canonical 的外围空白进入 Bridge。
+        require(stableKey == null || stableKey == StableKey.readPersistedIdentity(stableKey)) {
+            "Book $id 的身份键非法"
+        }
+    }
+
     val authorLabel: String
         get() = author?.takeIf { it.isNotBlank() } ?: "未知作者"
+
+    /** 已 pin 的身份；未 pin 时 fail-fast，避免 Bridge 在运行期按 tags 重新猜。 */
+    val identityKey: String
+        get() = checkNotNull(stableKey) { "Book $id 的身份尚未 pin" }
+
+    /** 只对 null 派生一次；已 pin 的对象原样返回。 */
+    fun withPinnedIdentity(): Book =
+        if (stableKey != null) this else copy(stableKey = StableKey.stableKeyFor(id, tags))
 
     val sizeLabel: String
         get() {
@@ -83,7 +118,7 @@ data class Book(
         }
 }
 
-/** 解析 fixtures.json（只关心 books 数组；坏条目跳过而不是整包失败）。 */
+/** 解析 fixtures.json（只关心 books 数组；坏条目跳过而不是整包失败）。显式 stableKey 优先，缺省按构造默认派生。 */
 fun parseBooks(json: String): List<Book> {
     val root = runCatching { JSONObject(json) }.getOrNull() ?: return emptyList()
     val array = root.optJSONArray("books") ?: return emptyList()
@@ -92,6 +127,7 @@ fun parseBooks(json: String): List<Book> {
         val item = array.optJSONObject(index) ?: continue
         val title = item.optString("title").takeIf { it.isNotBlank() } ?: "未命名"
         val author = item.optString("author").takeUnless { it.isBlank() || it == "null" }
+        val id = item.optLong("id", (index + 1).toLong())
         val tags = buildList {
             item.optJSONArray("tags")?.let { tagArray ->
                 for (tagIndex in 0 until tagArray.length()) {
@@ -99,8 +135,11 @@ fun parseBooks(json: String): List<Book> {
                 }
             }
         }
-        out += Book(
-            id = item.optLong("id", (index + 1).toLong()),
+        val explicitStableKey = StableKey.readPersistedIdentity(item.opt("stableKey"))
+            ?: StableKey.readPersistedIdentity(item.opt("stable_key"))
+        // 缺省不显式传 null：让 Book 构造默认派生，fixture 不能变成未 pin。
+        val book = Book(
+            id = id,
             title = title,
             author = author,
             format = BookFormat.fromRaw(item.optString("format")),
@@ -109,6 +148,7 @@ fun parseBooks(json: String): List<Book> {
             addedAt = item.optString("added_at").takeUnless { it.isBlank() || it == "null" },
             tags = tags,
         )
+        out += if (explicitStableKey != null) book.copy(stableKey = explicitStableKey) else book
     }
     return out
 }

@@ -140,9 +140,9 @@ fun BookGridItem(
     selectionMode: Boolean = false,
     selected: Boolean = false,
 ) {
-    val context = LocalContext.current
+    val progress by bookProgressState(book.id)
     // spec §2.1.3 / §7.3：视觉上无进度只显示格式（不写「未读」），TalkBack 末位才补「未读」。
-    val progressLabel = ReadingProgress.percentLabel(context, book.id)
+    val progressLabel = progress?.percentLabel()
     val a11yStatus = progressLabel ?: "未读"
     // 200% 字号：书名/作者/元数据允许多行——宁可卡片变高，也不在放大字号时截断文字。
     val largeFont = LocalDensity.current.fontScale >= 1.3f
@@ -334,17 +334,22 @@ fun EmptyLibrary(
 
 /** 有书但被搜索/筛选清空。 */
 @Composable
-fun NoMatches(onClear: () -> Unit, modifier: Modifier = Modifier) {
+fun NoMatches(
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+    actionLabel: String = "清除筛选",
+    message: String = "换个关键词，或清除筛选条件",
+) {
     StateBlock(
         title = "没有匹配的书",
-        message = "换个关键词，或清除筛选条件",
+        message = message,
         modifier = modifier
             .fillMaxSize()
             .padding(Spacing.xl),
         icon = Icons.Outlined.SearchOff,
         iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
         messageColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        action = { TextButton(onClick = onClear) { Text("清除筛选") } },
+        action = { TextButton(onClick = onClear) { Text(actionLabel) } },
     )
 }
 

@@ -239,13 +239,21 @@ class LibraryImportIdentityTest {
             "adoptDocument 的 tag 查询与文件校验要整体放 IO（Manager main scope 调用）",
             source.contains("val earlyExisting = withContext(Dispatchers.IO)"),
         )
-        assertTrue("早退前必须过结构完整性", source.contains("isUsableImportedFile(existingFile)"))
+        assertTrue(
+            "早退前必须过结构完整性（目录包需要整棵树校验，故用 entry 版本）",
+            source.contains("isUsableImportedEntry(existingFile)") ||
+                source.contains("isUsableImportedFile(existingFile)"),
+        )
         assertTrue(
             "孤儿扫描改用严格版本，坏文件不能被冷启复活",
             source.contains("isRecoverableOrphanLibraryFile(file)"),
         )
         assertTrue("repoint 后清理旧坏文件", source.contains("oldRepointedBrokenFile(existingFile"))
-        assertTrue("mergeImportTags 不能给坏文件补 tag", source.contains("if (!isUsableImportedFile(file)) return"))
+        assertTrue(
+            "mergeImportTags 不能给坏文件/残留目录包补 tag",
+            source.contains("if (!isUsableImportedEntry(file)) return") ||
+                source.contains("if (!isUsableImportedFile(file)) return"),
+        )
     }
 
     // ---------------------------------------------------------------- helpers

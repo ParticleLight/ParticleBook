@@ -64,16 +64,36 @@ class LibraryRecoveryP2Test {
     }
 
     @Test
-    fun fixtureWinsAndDuplicatePersistedPathKeepsOneEntry() {
+    fun samePathDifferentIdentityKeepsBothRows() {
         val dir = newTempDir("merge-dup")
         val fixturePath = File(dir, "fixture.epub").absolutePath
         val fixture = book(fixturePath, id = 7L, title = "fixture")
-        val duplicate = book(fixturePath, id = 8L, title = "persisted-dup")
+        val persisted = book(fixturePath, id = 8L, title = "persisted")
 
-        val merged = mergePersistedBooks(listOf(fixture), listOf(duplicate), dir)
-        assertEquals("同路径的持久化条目不能覆盖 fixtures 已有条目", 1, merged.size)
-        assertEquals("fixture", merged.single().title)
-        assertEquals(7L, merged.single().id)
+        val merged = mergePersistedBooks(listOf(fixture), listOf(persisted), dir)
+
+        // D0：path 只是文件位置，不是身份。同 path、不同 legacy key 必须两条都保留。
+        assertEquals(2, merged.size)
+        assertEquals(setOf(7L, 8L), merged.map { it.id }.toSet())
+        assertEquals(setOf("fixture", "persisted"), merged.map { it.title }.toSet())
+        assertEquals(setOf("legacy:7", "legacy:8"), merged.map { it.identityKey }.toSet())
+    }
+
+    @Test
+    fun unpinnedOldRowWithExplicitSafeKeyAcrossPathsIsAliasNotConflict() {
+        val dir = newTempDir("merge-saf-alias")
+        val firstPath = File(dir, "first.epub").absolutePath
+        val secondPath = File(dir, "second.epub").absolutePath
+
+        // 旧索引缺 stableKey，但 tags 已带确定 SAF 身份；另一条显式同 key 指向不同文件。
+        // SAF 不是 legacy 兜底，跨 path 的同一 SAF 是合法 alias，不能因为旧行未 pin 就拒绝。
+        val old = book(firstPath, id = 7L, tags = listOf("saf-uri:shared")).copy(stableKey = null)
+        val explicit = book(secondPath, id = 8L, tags = listOf("saf-uri:shared"))
+
+        val merged = mergePersistedBooks(emptyList(), listOf(old, explicit), dir)
+
+        assertEquals("同 SAF key 的两条都必须保留", 2, merged.size)
+        assertEquals(setOf("saf-uri:shared"), merged.map { it.identityKey }.toSet())
     }
 
     // ---------------------------------------------------------------- registerFile 幂等

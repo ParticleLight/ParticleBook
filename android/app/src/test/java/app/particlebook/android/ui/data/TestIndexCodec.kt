@@ -1,5 +1,7 @@
 package app.particlebook.android.ui.data
 
+import app.particlebook.android.data.StableKey
+
 /**
  * 单测专用最小 JSON 实现。
  *
@@ -202,8 +204,7 @@ internal class TestIndexCodec : LibraryIndexCodec {
             append("{\"id\":").append(book.id)
             append(",\"title\":").append(TestJson.quote(book.title))
             append(",\"author\":").append(book.author?.let(TestJson::quote) ?: "null")
-            append(",\"format\":")
-                .append(TestJson.quote(if (book.format == BookFormat.Pdf) "pdf" else "epub"))
+            append(",\"format\":").append(TestJson.quote(book.format.raw))
             append(",\"filePath\":").append(TestJson.quote(book.filePath))
             append(",\"fileSize\":").append(book.fileSize)
             append(",\"addedAt\":").append(book.addedAt?.let(TestJson::quote) ?: "null")
@@ -213,6 +214,7 @@ internal class TestIndexCodec : LibraryIndexCodec {
                 append(TestJson.quote(tag))
             }
             append("],\"rating\":").append(book.rating ?: "null")
+            append(",\"stableKey\":").append(TestJson.quote(book.withPinnedIdentity().identityKey))
             append("}")
         }
         append("]}")
@@ -225,6 +227,8 @@ internal class TestIndexCodec : LibraryIndexCodec {
             val item = TestJson.asObject(raw, "books[] 条目")
             val filePath = item["filePath"] as? String
                 ?: throw IllegalArgumentException("books[] 缺少 filePath")
+            val stableKey = StableKey.readPersistedIdentity(item["stableKey"])
+                ?: StableKey.readPersistedIdentity(item["stable_key"])
             Book(
                 id = item["id"] as? Long ?: throw IllegalArgumentException("books[] 缺少 id"),
                 title = item["title"] as? String ?: "未命名",
@@ -237,6 +241,8 @@ internal class TestIndexCodec : LibraryIndexCodec {
                     .map { it as String },
                 // 与生产一致：只认 1..5 的整数星，缺失/越界归 null（readBookRating 是生产纯函数）。
                 rating = readBookRating(item["rating"]),
+                // D0：缺字段/脏字段保持 null，交给 load/ensure 阶段 pin。
+                stableKey = stableKey,
             )
         }
     }
