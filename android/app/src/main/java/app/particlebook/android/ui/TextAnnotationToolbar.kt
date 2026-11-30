@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
  * 布局是**单行**：Row 天生不换行，窄屏放不下时整行横向滚动，而不是折成两行把正文往上顶
  * （阅读器里正文高度一变，页数、页码与阅读进度全跟着错）。因此根 Surface 撑满可用宽度，
  * 由宿主用外层的 margin/对齐决定它离屏幕边缘多远，横向滚动也才有确定的视口宽度。
+ * 翻译入口排在色点之前：工具条横向滚动，放最右会被裁到视口外（1440px/560dpi 实测）。
  *
  * 抬升只取**阴影**一种（不给 tonalElevation）：色调抬升是相对 app 的 surface 角色算出来的，
  * 而这条工具条底下压的是阅读页正文，页面底色来自阅读主题、不是 M3 的 surface；此时
@@ -59,6 +60,11 @@ internal fun TextAnnotationToolbar(
     onToggleBookmark: () -> Unit,
     onCopy: () -> Unit,
     onDismiss: () -> Unit,
+    /**
+     * 当前段文本的读取器。宿主（TextReaderScreen）手里就是 current.paragraphs[target].text，
+     * 接线时传 `{ current.paragraphs.getOrNull(target)?.text }`。默认 null = 还没接，不渲染入口。
+     */
+    translationText: (() -> String?)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     Surface(
@@ -82,6 +88,15 @@ internal fun TextAnnotationToolbar(
                 color = scheme.onSurfaceVariant,
             )
             Spacer(Modifier.width(Spacing.sm))
+            // 翻译入口放在最左：底栏横向滚动，放在最右会被裁到视口外（1440px / 560dpi 实测），
+            // 用户必须盲滑才找得到；翻译是选区/本段的主操作，必须默认可见。
+            translationText?.let { readParagraph ->
+                TranslationActionButton(
+                    selectionText = readParagraph,
+                    enabled = paragraphLength > 0,
+                    modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
+                )
+            }
             EpubAnnotationPalette.colors.forEach { color ->
                 HighlightColorDot(
                     color = color,

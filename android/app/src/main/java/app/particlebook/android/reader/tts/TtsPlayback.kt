@@ -11,6 +11,14 @@ internal interface TtsSpeaker {
     /** 语速倍率，1.0 为常速。 */
     fun setRate(rate: Float)
 
+    /**
+     * 选择朗读音色；null = 跟随系统（按语言自动选）。
+     *
+     * 默认空实现：音色是可选能力，既有 fake 与不关心音色的实现不必改写。
+     * 生产实现 [AndroidTtsSpeaker] 会把它落到 `TextToSpeech.setVoice`，失败时回退默认音色。
+     */
+    fun setVoice(key: String?) {}
+
     /** 覆盖式朗读一句；同一 utteranceId 只会回调一次 [onDone]。 */
     fun speak(text: String, utteranceId: String, onDone: (String) -> Unit)
 
@@ -251,6 +259,10 @@ internal class TtsPlayback(
         val id = currentUtteranceId()
         publish()
         onSentence(sentence)
+        // 每句开口前把进程内选择推给引擎：用户在朗读条里换音色后不必重开朗读，
+        // 下一句就换声。speaker 侧仍会在 speak 内再自查一次（幂等），
+        // 这样单独用 speaker（不经本状态机）也不会漏掉选择。
+        speaker.setVoice(TtsVoicePreferences.current())
         speaker.speak(sentence.text, id) { done -> onUtteranceDone(done) }
     }
 

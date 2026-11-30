@@ -1,6 +1,5 @@
 package app.particlebook.android.settings
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
@@ -19,7 +17,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -33,24 +30,31 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.particlebook.android.ui.Radius
 import app.particlebook.android.ui.Spacing
 
 /**
- * 设置页「翻译」分区（A023-3/4）。
+ * 设置页「翻译」分区里的 **API Key 行**（A023-3/4 的存储部分）。
  *
- * 只接收 [TranslationKeyController]，不依赖 AppRoot / SettingsScreen 内部状态，
- * 由 Lead 在 SettingsScreen 的 LazyColumn 中一行接线：
- * item { TranslationKeySection(remember { TranslationKeyController(
- *     SettingsSecretBridge(AndroidSecretStore(context.applicationContext))) }) }
- *
- * 视觉遵循 SettingsScreen §17.4：28dp 分组圆角、1dp outlineVariant 边框、行高 ≥64dp。
- * 页面不显示 Key 明文；Key 输入框使用 password 视觉变换，且不写入 rememberSaveable。
+ * 职责边界：
+ * - 这里只管 Key 的**存储**：状态展示、输入/更换、清除。Key 明文只在输入框里出现，
+ *   不写进 rememberSaveable、不回显、不拼进任何文案。
+ * - 「测试连接」**不是**这里的事：测试要真的发一次请求，而请求属于 ui 层的
+ *   TranslationService 装配，所以由调用方传入 [onTestConnection]；本行只负责按钮的
+ *   禁用态（[testing]）与把结果交给调用方渲染（[onMessage]）。
+ *   旧实现在这里调 TranslationMock（不联网、永远返回成功），与真实链路口径不一致，
+ *   已随本次改动移除。
+ * - 视觉不再自带分组标题与容器：调用方把它放进 SettingsScreen 的 SettingsGroup 里，
+ *   行高与左右内边距（64dp / 20dp）与同组其它行对齐。
  */
 @Composable
-fun TranslationKeySection(controller: TranslationKeyController) {
+fun TranslationKeyRow(
+    controller: TranslationKeyController,
+    testing: Boolean,
+    onTestConnection: () -> Unit,
+    onMessage: (text: String, ok: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     var status by remember(controller) { mutableStateOf(controller.status()) }
-    var feedback by remember { mutableStateOf<TranslationFeedback?>(null) }
     var dialogOpen by remember { mutableStateOf(false) }
     var clearDialogOpen by remember { mutableStateOf(false) }
     var keyInput by remember { mutableStateOf("") }
@@ -59,112 +63,80 @@ fun TranslationKeySection(controller: TranslationKeyController) {
         status = controller.status()
     }
 
-    Column(Modifier.fillMaxWidth().padding(horizontal = Spacing.screen)) {
-        Text(
-            text = "翻译",
-            style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.padding(start = 4.dp, top = Spacing.lg, bottom = Spacing.xs),
-        )
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(Radius.group),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        ) {
-            Column(Modifier.padding(vertical = 4.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 64.dp)
-                        .clickable {
-                            keyInput = ""
-                            feedback = null
-                            dialogOpen = true
-                        }
-                        .padding(horizontal = 20.dp, vertical = Spacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "翻译 API Key",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = status.message
-                                ?: "Key 只保存在本机 Keystore，不写入设置导出或备份",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Text(
-                        text = status.shortLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (status.isCorrupted) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        maxLines = 1,
-                    )
-                    Spacer(Modifier.size(Spacing.xxs))
-                    Icon(
-                        imageVector = Icons.Outlined.ChevronRight,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp),
-                    )
+    Column(modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 64.dp)
+                .clickable {
+                    keyInput = ""
+                    dialogOpen = true
                 }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 20.dp, end = 12.dp, bottom = 4.dp),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 20.dp, vertical = Spacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "翻译 API Key",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = status.message
+                        ?: "Key 只保存在本机 Keystore，不写入设置导出或备份",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = status.shortLabel,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (status.isCorrupted) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1,
+            )
+            Spacer(Modifier.size(Spacing.xxs))
+            Icon(
+                imageVector = Icons.Outlined.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 20.dp, end = 12.dp, bottom = Spacing.xxs),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            // 没有 Key 时同样可点：缺 Key 的结论要由真实请求给出来（面板文案会点名缺什么），
+            // 一个灰着不动的按钮反而让用户不知道差在哪。
+            TextButton(
+                onClick = onTestConnection,
+                enabled = !testing,
+                modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
+            ) {
+                Text(if (testing) "测试中…" else "测试连接")
+            }
+            if (status.state != TranslationKeyState.NOT_CONFIGURED) {
+                TextButton(
+                    onClick = { clearDialogOpen = true },
+                    modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
                 ) {
-                    TextButton(
-                        onClick = {
-                            val result = controller.test()
-                            feedback = TranslationFeedback(
-                                text = buildString {
-                                    append(result.message)
-                                    result.translatedText?.let { append("：").append(it) }
-                                },
-                                ok = result.ok,
-                            )
-                        },
-                    ) {
-                        Text("测试翻译")
-                    }
-                    if (status.state != TranslationKeyState.NOT_CONFIGURED) {
-                        TextButton(
-                            onClick = { clearDialogOpen = true },
-                            colors = ButtonDefaults.textButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error,
-                            ),
-                        ) {
-                            Text("清除")
-                        }
-                    }
+                    Text("清除")
                 }
             }
-        }
-        feedback?.let { item ->
-            Text(
-                text = item.text,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (item.ok) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.error
-                },
-                modifier = Modifier.padding(start = 4.dp, top = Spacing.xs, end = 4.dp),
-            )
         }
     }
 
@@ -189,7 +161,7 @@ fun TranslationKeySection(controller: TranslationKeyController) {
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     )
                     Text(
-                        text = "保存后可在「测试翻译」验证；Key 不会出现在设置/备份/日志中。",
+                        text = "保存后点「测试连接」会真的发一次请求；Key 不会出现在设置导出、备份或日志中。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = Spacing.xs),
@@ -202,7 +174,7 @@ fun TranslationKeySection(controller: TranslationKeyController) {
                     onClick = {
                         val result = controller.save(keyInput)
                         refresh()
-                        feedback = TranslationFeedback(result.message, result.ok)
+                        onMessage(result.message, result.ok)
                         dialogOpen = false
                         keyInput = ""
                     },
@@ -233,7 +205,7 @@ fun TranslationKeySection(controller: TranslationKeyController) {
                     onClick = {
                         val result = controller.clear()
                         refresh()
-                        feedback = TranslationFeedback(result.message, result.ok)
+                        onMessage(result.message, result.ok)
                         clearDialogOpen = false
                     },
                     colors = ButtonDefaults.textButtonColors(
@@ -251,8 +223,3 @@ fun TranslationKeySection(controller: TranslationKeyController) {
         )
     }
 }
-
-private data class TranslationFeedback(
-    val text: String,
-    val ok: Boolean,
-)

@@ -1,12 +1,18 @@
 package app.particlebook.android.settings
 
 /**
- * 翻译 mock：P1 阶段不联网，只验证「Key 已配置 → 翻译入口可用」的完整链路。
+ * **旧接口**：P1 阶段的离线 mock，永不联网，只要 Key 非空就一定"成功"。
  *
- * 真实翻译服务接入后，只需替换本对象的实现；[TranslationKeyController] 和设置 UI 不需要改。
- * 该对象不读取 SecretStore、不依赖 Android，JVM 单测可直接调用。
+ * 真实链路已经落地（[TranslationService] + ui.TranslationSettingsSection + 选区工具条），
+ * 设置页与选区面板都改走真实服务；本对象只剩 [TranslationKeyController.test] 这一个调用方，
+ * 而那个方法也已标为 @Deprecated 并降为 internal。改 internal 的目的就是让它无法再从
+ * 外部（其它模块、将来的 UI）被误当正式翻译能力用；既有契约测试仍可在同模块内覆盖它。
  */
-object TranslationMock {
+@Deprecated(
+  message = "旧接口：离线 mock，永远成功，禁止接 UI。真实翻译走 TranslationService。",
+  level = DeprecationLevel.WARNING,
+)
+internal object TranslationMock {
 
     /** 设置页测试按钮使用的固定样例；不把用户输入写进日志或设置。 */
     const val DEFAULT_SAMPLE_TEXT = "Hello, ParticleBook."
@@ -46,8 +52,12 @@ object TranslationMock {
     }
 }
 
-/** UI/测试共用的 mock 翻译返回值；[translatedText] 只含 mock 文本，不含 Key。 */
-data class TranslationMockResult(
+/** [TranslationMock] 的返回值；只含 mock 文本，不含 Key。随 [TranslationMock] 一起标为旧接口。 */
+@Deprecated(
+  message = "旧接口：仅用于 TranslationKeyController.test 的历史契约测试",
+  level = DeprecationLevel.WARNING,
+)
+internal data class TranslationMockResult(
     val ok: Boolean,
     val message: String,
     val translatedText: String? = null,

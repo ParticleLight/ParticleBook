@@ -71,6 +71,13 @@ class PdfSelectionState(
     val canAnnotate: Boolean
         get() = annotationStore != null && selection?.hasText == true
 
+    /**
+     * 翻译入口的可用性：有文本就能翻。Key / baseUrl / model 是否配好不在这里判断——
+     * 那属于远端配置，翻译面板会给出具体缺哪一项以及去哪补，比一个不明所以的灰按钮有用。
+     */
+    val canTranslate: Boolean
+        get() = selection?.hasText == true
+
     fun begin(page: Int, xNorm: Float, yNorm: Float) {
         lastActionError = null
         selection = runCatching { controller.begin(page, xNorm, yNorm) }.getOrNull()
@@ -283,6 +290,12 @@ fun PdfSelectionToolbar(
                 enabled = state.canAnnotate,
                 colors = actionColors,
             ) { Text("笔记") }
+            // 翻译只读选区、不落库、不清选区：用户可能想对照原文，也可能想复制译文后继续高亮。
+            TranslationActionButton(
+                selectionText = { state.selection?.text },
+                enabled = state.canTranslate,
+                colors = actionColors,
+            )
         }
     }
 

@@ -2,13 +2,15 @@ package app.particlebook.android.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -139,8 +141,16 @@ internal fun annotationsOnPage(
 }
 
 /**
- * 底栏选区工具条：4 色高亮 + 笔记 + 复制。始终在固定 64dp 底栏内，
+ * 底栏选区工具条：4 色高亮 + 笔记 + 复制 + 翻译。始终在固定 64dp 底栏内，
  * 不因为出现选区而改变正文高度（否则页数会变、进度会错）。
+ *
+ * [translationText] 是选中文本的读取器：宿主（EpubReaderScreen 的 ReaderBottomBar）本来就握着
+ * captureSelection 的结果，接线时传 `{ captureSelection()?.text }`。默认 null 表示宿主还没接，
+ * 此时不渲染翻译入口——宁可不显示，也不给一个点了没反应的按钮。
+ *
+ * 动作从 3 个涨到 4 个之后，单行在窄屏 + 大字号下会超出底栏宽度，所以整行横向可滚动：
+ * 放得下时照旧居中，放不下时滑动可达，底栏高度不变（高度一变页数/进度就会错）。
+ * 翻译入口必须排在色点之前：放在最右会被裁到视口外，用户不滑就看不到（1440px/560dpi 实测）。
  */
 @Composable
 internal fun EpubSelectionToolbar(
@@ -148,9 +158,14 @@ internal fun EpubSelectionToolbar(
     onHighlight: (String) -> Unit,
     onNote: () -> Unit,
     onCopy: () -> Unit,
+    translationText: (() -> String?)? = null,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        // horizontalScroll 在 fillMaxWidth 之外没有意义，这里刻意不 fillMaxWidth：
+        // 滚动容器按内容取宽，宿主 Box 的 Center 让它在放得下时保持居中。
+        modifier = Modifier
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = Spacing.xs),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -160,6 +175,14 @@ internal fun EpubSelectionToolbar(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.width(Spacing.sm))
+        // 翻译入口放在色点之前：底栏是横向滚动容器，放在最右会在 1440px 默认字号下被裁到视口外，
+        // 用户必须盲滑才找得到；翻译是选区的主操作，必须默认可见。
+        translationText?.let { readSelection ->
+            TranslationActionButton(
+                selectionText = readSelection,
+                enabled = selectedLength > 0,
+            )
+        }
         // 4 色色点在 64dp 底栏里：横向宽度受底栏限制（还要给「已选 n 字」和两个动作让位），
         // 所以色点 24dp（Spacing.lg）、命中区纵向撑满 48dp（Spacing.minTouchTarget）；
         // 色点本身用内容色（有意图的持久化色），命中区不留裸 hex。

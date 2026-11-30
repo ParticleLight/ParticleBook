@@ -41,10 +41,16 @@ data class TranslationKeyResult(
  * 只依赖 [SettingsSecretBridge]，不依赖 Compose / Context / AppRoot，便于 JVM 单测：
  * - [status] 把 SecretStore 的 null / 密文错误映射成三态，所有异常都转成中文提示；
  * - [save] / [clear] 包装 Keystore 异常，不把异常文本或 Key 明文传给 UI；
- * - [test] 走 [TranslationMock]，永不联网。
+ * - [test] 是**旧接口**：走 [TranslationMock]，永不联网、永不失败。设置页的「测试连接」已
+ *   改用真实链路（[TranslationService] + ui.TranslationSettingsSection），全仓不再有 UI 调用它；
+ *   它被标为 @Deprecated 并降为 internal，只留给既有 Mock 契约测试，防止将来又被当成正式能力。
  *
- * 接线（Lead 在 SettingsScreen 中一行）：
- * TranslationKeySection(remember { TranslationKeyController(SettingsSecretBridge(AndroidSecretStore(context.applicationContext))) })
+ * 接线（SettingsScreen 里已经建好实例，翻译分区与选区面板共用）：
+ * TranslationSettingsSection(
+ *     store = settingsStore,
+ *     keyController = remember { TranslationKeyController(SettingsSecretBridge(AndroidSecretStore(context.applicationContext))) },
+ *     service = rememberTranslationService(),
+ * )
  */
 class TranslationKeyController(
     private val bridge: SettingsSecretBridge,
@@ -100,10 +106,17 @@ class TranslationKeyController(
     }
 
     /**
-     * 设置页测试按钮：按当前 Key 状态调用 mock 翻译。
-     * 不会把 Key 传给 mock 返回值，也不会写日志。
+     * 旧接口：按当前 Key 状态调用离线 mock。
+     *
+     * 它永远返回成功（只要 Key 非空），与真实网络链路口径相反，因此**不得再接到任何 UI**：
+     * 设置页的「测试连接」走 [TranslationService.translate]，选区工具条走真实服务。
+     * 这里降为 internal + @Deprecated，只保留给既有的 Mock 契约测试。
      */
-    fun test(text: String = TranslationMock.DEFAULT_SAMPLE_TEXT): TranslationMockResult {
+    @Deprecated(
+        message = "旧接口：离线 mock 永远成功；UI 请用 TranslationService.translate",
+        level = DeprecationLevel.WARNING,
+    )
+    internal fun test(text: String = TranslationMock.DEFAULT_SAMPLE_TEXT): TranslationMockResult {
         val status = status()
         if (status.state == TranslationKeyState.NOT_CONFIGURED) {
             return TranslationMock.translate(null, text)

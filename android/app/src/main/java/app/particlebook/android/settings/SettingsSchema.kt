@@ -165,6 +165,10 @@ object SettingsSchema {
     const val VERSION = 1
     const val VERSION_KEY = "schemaVersion"
 
+    /** 阅读目标键：设置页与统计页共用同一字符串，避免手写漂移。 */
+    const val READING_DAILY_GOAL_KEY = "reading.dailyGoalMinutes"
+    const val READING_WEEKLY_GOAL_KEY = "reading.weeklyGoalMinutes"
+
     // ── 37 个键：基础 12 + 封面缓存 1 + TTS 6 + 翻译 7 + 阅读目标 2 + 词典 4 + 备份 5 ──
     val GLOBAL_SPECS: List<SettingSpec> = listOf(
         enum("theme", "dark", listOf("light", "dark", "sepia")),
@@ -197,8 +201,8 @@ object SettingsSchema {
         string("translation.targetLanguage", "zh", 32),
         int("translation.timeoutSeconds", 60, 5, 300),
 
-        int("reading.dailyGoalMinutes", 30, 0, 1440),
-        int("reading.weeklyGoalMinutes", 180, 0, 10080),
+        int(READING_DAILY_GOAL_KEY, 30, 0, 1440),
+        int(READING_WEEKLY_GOAL_KEY, 180, 0, 10080),
 
         bool("dictionary.enabled", true),
         string("dictionary.provider", "local", 64),
