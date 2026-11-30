@@ -36,9 +36,44 @@ class ImportUriTest {
 
     @Test
     fun bookFormatForImportRejectsUnknownTypes() {
-        assertEquals(BookFormat.Unsupported, bookFormatForImport("book.azw3", null))
+        assertEquals(BookFormat.Unsupported, bookFormatForImport("book.lit", null))
         assertEquals(BookFormat.Unsupported, bookFormatForImport("未命名", null))
         assertEquals(BookFormat.Unsupported, bookFormatForImport("未命名", "application/octet-stream"))
+        // 压缩包的通用 MIME 太宽：不能当成漫画，否则普通 zip 会被送进漫画阅读器。
+        assertEquals(BookFormat.Unsupported, bookFormatForImport("未命名", "application/zip"))
+        assertEquals(BookFormat.Unsupported, bookFormatForImport("未命名", "application/vnd.rar"))
+    }
+
+    @Test
+    fun bookFormatForImportMapsNewFormatsByExtension() {
+        assertEquals(BookFormat.Mobi, bookFormatForImport("book.mobi", null))
+        // .azw 与 .mobi 同容器，按 MOBI 读；.azw3 才是 KF8。
+        assertEquals(BookFormat.Mobi, bookFormatForImport("book.azw", null))
+        assertEquals(BookFormat.Azw3, bookFormatForImport("book.azw3", null))
+        assertEquals(BookFormat.Docx, bookFormatForImport("论文.DOCX", null))
+        assertEquals(BookFormat.Cbz, bookFormatForImport("comic.cbz", null))
+        assertEquals(BookFormat.Cbr, bookFormatForImport("comic.cbr", null))
+    }
+
+    @Test
+    fun bookFormatForImportMapsNewFormatsByMime() {
+        assertEquals(BookFormat.Mobi, bookFormatForImport("未命名", "application/x-mobipocket-ebook"))
+        assertEquals(BookFormat.Azw3, bookFormatForImport("未命名", "application/vnd.amazon.ebook"))
+        assertEquals(
+            BookFormat.Docx,
+            bookFormatForImport("未命名", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        )
+        assertEquals(BookFormat.Cbz, bookFormatForImport("未命名", "application/vnd.comicbook+zip"))
+        assertEquals(BookFormat.Cbr, bookFormatForImport("未命名", "application/vnd.comicbook-rar"))
+    }
+
+    @Test
+    fun bookFormatForImportPrefersExtensionOverMime() {
+        // 扩展名优先：provider 把 .cbz 报成 application/pdf 时，仍按漫画处理（否则会被送进 PDF 渲染器）。
+        assertEquals(BookFormat.Cbz, bookFormatForImport("comic.cbz", "application/pdf"))
+        assertEquals(BookFormat.Azw3, bookFormatForImport("book.azw3", "application/octet-stream"))
+        // 反过来：扩展名认识就不再看 MIME，文本类不会被 MIME 的 application/pdf 抢走。
+        assertEquals(BookFormat.Text, bookFormatForImport("notes.txt", "application/pdf"))
     }
 
     @Test

@@ -120,6 +120,7 @@ import app.particlebook.android.reader.ReaderAnnotation
 import app.particlebook.android.ui.data.Book
 import app.particlebook.android.ui.data.BookFormat
 import app.particlebook.android.ui.data.ReadingProgress
+import app.particlebook.android.ui.data.nativeReadableFormats
 import app.particlebook.android.reader.ReaderLocator
 import app.particlebook.android.reader.export.AnnotationExportPlanner
 import app.particlebook.android.reader.pdf.PdfNormalizedRect
@@ -278,7 +279,11 @@ internal fun ReaderScreen(
             onFontSizeChange = onFontSizeChange,
             onLineHeightChange = onLineHeightChange,
         )
-        BookFormat.Text, BookFormat.Markdown, BookFormat.Fb2, BookFormat.Html -> TextReaderScreen(
+        // MOBI / AZW3 / DOCX 与文本类同一条渲染链路：解析器已经把容器投影成段落流，
+        // 阅读器不需要知道文件是 PalmDOC、zip 还是 XML。
+        BookFormat.Text, BookFormat.Markdown, BookFormat.Fb2, BookFormat.Html,
+        BookFormat.Mobi, BookFormat.Azw3, BookFormat.Docx,
+        -> TextReaderScreen(
             book = book,
             onBack = onBack,
             annotationStore = annotationStore,
@@ -289,13 +294,15 @@ internal fun ReaderScreen(
             onLineHeightChange = onLineHeightChange,
             imageSaveAction = imageSaveAction,
         )
+        // 漫画只有整页图片、没有文本层：字号/行高/标注/搜索命中位置都不适用，只透传返回。
+        BookFormat.Cbz, BookFormat.Cbr -> ComicReaderScreen(book = book, onBack = onBack)
         BookFormat.Unsupported -> UnsupportedReaderScreen(book = book, onBack = onBack)
     }
 }
 
 /**
- * 未知格式入口：不把 AZW3/DOCX/MOBI 之类硬塞进 EPUB 解析器，也不让点击无反应。
- * 明确告诉用户当前支持哪几种格式，并保留返回路径。
+ * 未知格式入口：不把不认识的文件硬塞进 EPUB 解析器，也不让点击无反应。
+ * 明确告诉用户当前支持哪几种格式（清单由 [nativeReadableFormats] 派生），并保留返回路径。
  */
 @Composable
 private fun UnsupportedReaderScreen(book: Book, onBack: () -> Unit) {
@@ -323,7 +330,8 @@ private fun UnsupportedReaderScreen(book: Book, onBack: () -> Unit) {
             Text("暂不支持此格式", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(8.dp))
             Text(
-                "《" + book.title + "》是 " + book.format.label + " 格式，当前原生阅读器支持 EPUB、PDF、TXT、Markdown、FB2 与 HTML。",
+                "《" + book.title + "》是 " + book.format.label + " 格式，当前原生阅读器支持 " +
+                    nativeReadableFormats() + "。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

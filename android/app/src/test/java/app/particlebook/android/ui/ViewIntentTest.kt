@@ -15,7 +15,7 @@ import javax.xml.parsers.DocumentBuilderFactory
  * 系统「打开方式」的静态契约。
  *
  * 单测跑在 JVM 上，没有 Robolectric，不能真的发一个 ACTION_VIEW Intent；所以这里钉三件事：
- * 1) Manifest 确实声明了 VIEW/DEFAULT/BROWSABLE + content/file + 九种 MIME（含三个别名），且 launchMode
+ * 1) Manifest 确实声明了 VIEW/DEFAULT/BROWSABLE + content/file + 十四种 MIME（含别名与新格式），且 launchMode
  *    能让已存在的 Activity 收到 onNewIntent（standard 会新建实例，token 就丢了）；
  * 2) token 消费是幂等的：同一个 token 只导入一次，新 token 必导入；
  * 3) Activity 覆盖了 onNewIntent，并把 token 存进 savedInstanceState，重建不重复消费。
@@ -58,6 +58,12 @@ class ViewIntentTest {
             "application/fb2",
             "text/html",
             "application/xhtml+xml",
+            // 新格式：MOBI / AZW3 / DOCX / CBZ / CBR。少一个，系统「打开方式」里就不会出现本应用。
+            "application/x-mobipocket-ebook",
+            "application/vnd.amazon.ebook",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.comicbook+zip",
+            "application/vnd.comicbook-rar",
         ).forEach { mime ->
             assertTrue("缺少 MIME：$mime", mime in mimeTypes)
         }

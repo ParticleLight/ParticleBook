@@ -447,7 +447,14 @@ class SearchRealFixtureTest {
         assertEquals(SearchIndexFormat.Html, SearchIndexFormat.fromFileName("r8-fixture.xhtml"))
         assertEquals(SearchIndexFormat.Pdf, SearchIndexFormat.fromFileName("r8-fixture.pdf"))
         assertEquals(SearchIndexFormat.Epub, SearchIndexFormat.fromFileName("r8-fixture.epub"))
-        assertNull(SearchIndexFormat.fromFileName("r8-fixture.mobi"))
+        assertEquals(SearchIndexFormat.Mobi, SearchIndexFormat.fromFileName("r8-fixture.mobi"))
+        // .azw 与 .mobi 同一 PalmDOC 容器；.azw3 是 KF8，单独一个 docType。
+        assertEquals(SearchIndexFormat.Mobi, SearchIndexFormat.fromFileName("r8-fixture.azw"))
+        assertEquals(SearchIndexFormat.Azw3, SearchIndexFormat.fromFileName("r8-fixture.azw3"))
+        assertEquals(SearchIndexFormat.Docx, SearchIndexFormat.fromFileName("r8-fixture.docx"))
+        // 漫画只有页图像、没有文本层：不建索引，也就不能被认成任何文本格式。
+        assertNull(SearchIndexFormat.fromFileName("r8-fixture.cbz"))
+        assertNull(SearchIndexFormat.fromFileName("r8-fixture.cbr"))
         assertEquals("text", SearchIndexFormat.Markdown.docType)
         assertEquals("text", SearchIndexFormat.Txt.docType)
     }

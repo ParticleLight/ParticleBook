@@ -292,6 +292,10 @@ fun ParticleBookApp(
     val themeMode = AppThemeMode.entries.firstOrNull { it.name == themeModeName } ?: AppThemeMode.System
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     var openBookId by rememberSaveable { mutableLongStateOf(-1L) }
+    // 刚 open、书架还没追上的书 id：导入提交（store 提交成功）到 store.books 里出现这本书之间有一帧以上
+    // 的延迟，这段时间 openBook 仍是 null。没有这个 pending 标记，下面的仲裁会在同一帧把阅读器关掉
+    // （ACTION_VIEW 首次打开一本新书就停在书架，第二次打开才正常）。它只活到书架追上或宽限期结束。
+    var pendingOpenBookId by remember { mutableLongStateOf(-1L) }
     // 路由可以恢复，用户点击的计时只属于当前打开会话。
     var epubOpenTiming by remember { mutableStateOf<EpubOpenTiming?>(null) }
     var fontSize by rememberSaveable { mutableIntStateOf(preferences.fontSize) }
@@ -490,12 +494,15 @@ fun ParticleBookApp(
             null
         }
         openBookId = book.id
+        // 记下这次 open 的 id：书架状态追上来之前不许被仲裁关掉。已在书架的书会在下一次重组里清掉。
+        pendingOpenBookId = book.id
     }
 
     fun closeReader() {
         epubOpenTiming = null
         pendingJumpLocator = null
         openBookId = -1L
+        pendingOpenBookId = -1L
     }
 
     /**
@@ -566,8 +573,38 @@ fun ParticleBookApp(
             }
     }
 
+    // 阅读器与书架状态的仲裁（纯函数在文件末尾，JVM 单测覆盖）。
+    //
+    // 关键约束：openReader 可能在「书刚提交进 store、store.books 还没更新」的那一帧被调用（ACTION_VIEW
+    // 首次导入、批量导入自动打开）。此时 openBook 仍是 null，如果直接按「书不在书架」关掉阅读器，用户
+    // 会看到阅读器闪一下又回到书架。所以刚 open 的 id 先记成 pending，等书架追上；宽限期满还没出现才关
+    // —— 书真的被删（pending 为 -1）时立刻关，不能为了这个修复把「删书后阅读器还开着」变成常态。
     LaunchedEffect(books, store.loading, openBookId) {
-        if (!store.loading && openBookId >= 0L && openBook == null) closeReader()
+        val target = openBookId
+        when (reconcileOpenBook(target, openBook != null, store.loading, pendingOpenBookId == target)) {
+            OpenBookReconcile.Idle -> Unit
+            OpenBookReconcile.Keep -> pendingOpenBookId = -1L
+            OpenBookReconcile.Close -> closeReader()
+            OpenBookReconcile.AwaitLibrary -> {
+                delay(OpenBookSettleMillis)
+                // 二次判定用同一个纯函数（settled = true 表示宽限期已过，pending 不再豁免）。
+                val resolution = reconcileOpenBook(
+                    openBookId = target,
+                    inLibrary = books.any { it.id == target },
+                    loading = store.loading,
+                    pendingOpen = pendingOpenBookId == target,
+                    settled = true,
+                )
+                // 期间切到别的书/关掉阅读器：这次仲裁已过期，交给新一轮 effect。
+                if (openBookId != target) return@LaunchedEffect
+                when (resolution) {
+                    // 书架在延迟期间追上了（effect 会被 books 变化重启，这里只是兜底）。
+                    OpenBookReconcile.Keep -> pendingOpenBookId = -1L
+                    OpenBookReconcile.Close -> closeReader()
+                    OpenBookReconcile.Idle, OpenBookReconcile.AwaitLibrary -> Unit
+                }
+            }
+        }
     }
 
     fun exitSelection() {
@@ -630,12 +667,8 @@ fun ParticleBookApp(
     val launchImport: () -> Unit = {
         // 导入进行中不再排第二个批次：顺序导入 + 单写者，重复进入只会让用户以为按钮没反应。
         if (!batchImportRunning) {
-            importLauncher.launch(
-                (BookFormat.entries.filter { it.isReadable }.map { it.mime } +
-                    listOf("application/octet-stream", "application/xhtml+xml", "application/xml", "text/xml", "text/x-markdown"))
-                    .distinct()
-                    .toTypedArray(),
-            )
+            // MIME 清单由 BookFormat 派生：加格式时只改枚举，这里不会再漏一个（漏了用户在系统选择器里就看不到自己的书）。
+            importLauncher.launch(BookFormat.importMimeTypes().toTypedArray())
         }
     }
     val confirmDelete: () -> Unit = confirm@{
@@ -1374,6 +1407,54 @@ private fun AppShell(
         }
     }
 }
+
+/**
+ * 阅读器打开请求与书架状态之间的仲裁结果。
+ *
+ * 四种结果对应四种真实时序：书架还没首载完（[Idle]）、书已在书架（[Keep]）、刚 open 但书架状态
+ * 还没追上（[AwaitLibrary]）、书确定不在书架（[Close]，被删或导入结果被并发移除）。
+ */
+internal enum class OpenBookReconcile {
+    Idle,
+    Keep,
+    AwaitLibrary,
+    Close,
+}
+
+/**
+ * 判断「这次 openBookId 该不该继续打开阅读器」。
+ *
+ * 抽成纯函数是因为它要覆盖的正是导入与书架状态之间的**时序竞态**：ACTION_VIEW 首次打开一本新书时，
+ * openReader 在 store 提交成功之后、store.books 更新之前执行，那一帧里书架里还没有这本书。
+ * 旧实现直接按「不在书架」关掉阅读器，于是首次打开停在书架、第二次打开才正常。
+ *
+ * @param openBookId 当前请求打开的书籍 id（-1 表示没有）
+ * @param inLibrary 书架当前是否已包含这本书
+ * @param loading 书架是否还在首载
+ * @param pendingOpen 这次 open 是否是刚发生、还在等书架追上
+ * @param settled 宽限期是否已过：过了之后 pending 不再豁免，避免书永远不出现时停在加载页
+ */
+internal fun reconcileOpenBook(
+    openBookId: Long,
+    inLibrary: Boolean,
+    loading: Boolean,
+    pendingOpen: Boolean,
+    settled: Boolean = false,
+): OpenBookReconcile = when {
+    // 首载没结束就下结论会把「还没读到索引」当成「书不存在」。
+    loading || openBookId < 0L -> OpenBookReconcile.Idle
+    inLibrary -> OpenBookReconcile.Keep
+    pendingOpen && !settled -> OpenBookReconcile.AwaitLibrary
+    else -> OpenBookReconcile.Close
+}
+
+/**
+ * 等书架状态追上刚 open 的书的宽限期。
+ *
+ * 一帧通常就够（store 用状态流提交后立刻重组），但导入成功 → 书架列表更新要经过一次数据库读取与
+ * 列表 diff；1s 在真机上足够宽，而书真的被删时这条路径根本不走（pending 为 -1，立即关）。
+ */
+private const val OpenBookSettleMillis = 1_000L
 
 /**
  * 悬浮胶囊底栏（§17.2.4 / R5）：288×64dp 三等分（88dp/项），无导入圆钮、无竖分隔。

@@ -579,8 +579,8 @@ class LibraryFileRecoveryTest {
         // 大小写不敏感。
         assertEquals(BookFormat.Html, detectBookFormat(write("PAGE.HTML", real)))
         assertEquals(BookFormat.Html, detectBookFormat(write("page.HtM", real)))
-        // HTML 没有魔数可依：无扩展名时 detectBookFormat 只能落到 Unsupported。
-        assertEquals(BookFormat.Unsupported, detectBookFormat(write("no-ext-page", real)))
+        // HTML 没有魔数，但无扩展名时按内容兜底能认出来（否则「未命名」的网页会被标成暂不支持）。
+        assertEquals(BookFormat.Html, detectBookFormat(write("no-ext-page", real)))
     }
 
     /** 在 filesDir/_pb_files（冷启扫描的唯一目录）下建文件。 */

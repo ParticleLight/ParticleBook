@@ -5,10 +5,16 @@ import org.json.JSONObject
 import java.util.Locale
 
 /**
- * 书架条目格式。原生阅读支持 EPUB / PDF / TXT / Markdown / FB2 / HTML；其他格式保留条目但入口
- * 明确提示不支持，不能再像 P0 那样把未知格式默认当 EPUB（否则 AZW3 会被送进 EPUB 解析器）。
+ * 书架条目格式。除 [Unsupported] 外每种都有原生阅读器：EPUB / PDF 有固定版式，其余走滚动式
+ * 阅读器（文本流）或漫画阅读器（整页图片）。未知格式保留条目但入口明确提示不支持，不能再像 P0
+ * 那样把未知格式默认当 EPUB（否则 AZW3 会被送进 EPUB 解析器）。
  *
- * 文本类（TXT / Markdown / FB2 / HTML）共用同一个滚动式阅读器：它们没有固定版式，进度按段落位置记。
+ * 新格式单独成成员而不是折进已有成员，是因为解析器、进度语义与跳转契约都不同：
+ * - [Mobi] / [Azw3] 同属 Kindle 家族但容器不同（PalmDOC/MOBI 记录表 vs KF8 的 EPUB 式 zip 骨架），
+ *   拆开才能让导入侧按扩展名选对解析器，也才能让搜索索引记下真实 docType。
+ * - [Docx] 是 zip + OOXML，段落语义比纯文本强（标题层级、列表），但复用同一套段落流。
+ * - [Cbz] / [Cbr] 只有页图像、没有文本层，进度按页码记，因此单独暴露 [isComic]，
+ *   避免被文本阅读器当成空文件。
  */
 enum class BookFormat(val label: String, val mime: String, val raw: String) {
     Epub("EPUB", "application/epub+zip", "epub"),
@@ -29,14 +35,61 @@ enum class BookFormat(val label: String, val mime: String, val raw: String) {
      * 与文本类共用滚动式阅读器。只读正文，不执行脚本、不加载外部资源。
      */
     Html("HTML", "text/html", "html"),
+
+    /**
+     * MOBI（Mobipocket，含未压缩 PalmDOC）：由 [app.particlebook.android.reader.mobi.MobiParser]
+     * 解出段落流后进滚动式阅读器。压缩方式与编码写在容器头里，所以必须按文件解析而不能按扩展名猜。
+     */
+    Mobi("MOBI", "application/x-mobipocket-ebook", "mobi"),
+
+    /**
+     * AZW3（KF8）：Amazon 的 EPUB 式容器，MIME 用 Amazon 注册的 application/vnd.amazon.ebook。
+     * 与 [Mobi] 分开是因为 KF8 的段落来自 zip 内的 XHTML 而非 PalmDOC 记录，解析路径不同。
+     */
+    Azw3("AZW3", "application/vnd.amazon.ebook", "azw3"),
+
+    /**
+     * DOCX（OOXML）：zip + word/document.xml，由
+     * [app.particlebook.android.reader.docx.DocxParser] 抽段落与标题层级后进滚动式阅读器。
+     * 只读正文与标题，不解析样式表、脚注与批注。
+     */
+    Docx(
+        "DOCX",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "docx",
+    ),
+
+    /** CBZ：zip 打包的整页图片（漫画）。只有页图像，没有文本层，进度按页码记。 */
+    Cbz("CBZ", "application/vnd.comicbook+zip", "cbz"),
+
+    /** CBR：RAR 打包的整页图片（漫画），与 [Cbz] 仅容器不同，阅读侧行为一致。 */
+    Cbr("CBR", "application/vnd.comicbook-rar", "cbr"),
     Unsupported("不支持", "application/octet-stream", "unsupported");
 
     /** 是否有原生阅读器实现；UI 入口据此禁用或提示。 */
     val isReadable: Boolean
         get() = this != Unsupported
 
-    /** 走滚动式文本阅读器的格式（TXT / Markdown / FB2 / HTML）：没有固定版式，进度按段落位置记。 */
-    val isTextLike: Boolean get() = this == Text || this == Markdown || this == Fb2 || this == Html
+    /** 走滚动式文本阅读器的格式：没有固定版式，进度按段落位置记。 */
+    val isTextLike: Boolean
+        get() = this == Text || this == Markdown || this == Fb2 || this == Html ||
+            this == Mobi || this == Azw3 || this == Docx
+
+    /**
+     * 漫画格式：整页图片、无文本层。
+     *
+     * 单独成一个判定而不是复用 [isTextLike] 的反面，是因为 [Unsupported] 也不走文本阅读器，
+     * 但它的入口是「不支持」提示页，不能进漫画阅读器。
+     */
+    val isComic: Boolean get() = this == Cbz || this == Cbr
+
+    /**
+     * 说明句里的格式名。徽章用 [label]（短：MD / TXT / CBZ），散文里用这个名字。
+     *
+     * 只有 Markdown 不同：徽章位置放不下 "Markdown"，但「支持 Markdown」比「支持 MD」好懂。
+     * 单独留一个属性而不是在文案里手写，是为了让「支持的格式」清单永远由枚举派生。
+     */
+    val readableName: String get() = if (this == Markdown) "Markdown" else label
 
     companion object {
         fun fromRaw(raw: String?): BookFormat = when (raw?.lowercase(Locale.US)) {
@@ -46,10 +99,49 @@ enum class BookFormat(val label: String, val mime: String, val raw: String) {
             "md", "markdown" -> Markdown
             "fb2" -> Fb2
             "html", "htm", "xhtml" -> Html
+            "mobi" -> Mobi
+            // azw 是同一 PalmDOC 容器的旧扩展名，按 MOBI 读；azw3 才是 KF8。
+            "azw" -> Mobi
+            "azw3" -> Azw3
+            "docx" -> Docx
+            "cbz" -> Cbz
+            "cbr" -> Cbr
             else -> Unsupported
         }
+
+        /**
+         * 系统文件选择器（SAF）该放行的 MIME 白名单。
+         *
+         * 两条约束同时成立才这么写：一是各家对同一扩展名的 MIME 报法不统一（.cbz 常被报成
+         * application/zip、.cbr 报成 application/vnd.rar、.docx 报成 application/octet-stream），
+         * 只列 [BookFormat.mime] 会让用户在选择器里看不到自己的书；二是选择器按 MIME 过滤，
+         * 放开成通配会连带出相册与音频，所以别名逐个列。
+         *
+         * 放进来只代表「能选中」，真正的格式判定仍在导入侧，按扩展名优先、MIME 兜底。
+         */
+        fun importMimeTypes(): List<String> = buildList {
+            BookFormat.entries.filter { it.isReadable }.forEach { add(it.mime) }
+            add("application/octet-stream")
+            add("application/xhtml+xml")
+            add("application/xml")
+            add("text/xml")
+            add("text/x-markdown")
+            // 压缩容器：.cbz/.cbr/.docx/.azw3 都可能被系统报成这两种之一。
+            add("application/zip")
+            add("application/vnd.rar")
+            add("application/x-rar-compressed")
+        }.distinct()
     }
 }
+
+/**
+ * 原生阅读器支持的格式清单（顿号分隔），供「支持的格式」弹窗与不支持页共用。
+ *
+ * 两处文案各写一份时，加一种格式很容易只改一处，用户就会在一个地方看到「支持 CBZ」、
+ * 在另一个地方看到「不支持 CBZ」。派生自 [BookFormat] 就不会漏。
+ */
+internal fun nativeReadableFormats(): String =
+    BookFormat.entries.filter { it.isReadable }.joinToString("、") { it.readableName }
 
 /** 书架条目，字段与 assets/fixtures.json 的 books[] 对齐。 */
 data class Book(

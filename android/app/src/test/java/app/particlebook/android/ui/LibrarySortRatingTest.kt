@@ -205,6 +205,11 @@ class LibrarySortRatingTest {
             FormatFilter.Markdown to BookFormat.Markdown,
             FormatFilter.Fb2 to BookFormat.Fb2,
             FormatFilter.Html to BookFormat.Html,
+            FormatFilter.Mobi to BookFormat.Mobi,
+            FormatFilter.Azw3 to BookFormat.Azw3,
+            FormatFilter.Docx to BookFormat.Docx,
+            FormatFilter.Cbz to BookFormat.Cbz,
+            FormatFilter.Cbr to BookFormat.Cbr,
         )
 
         cases.forEach { (filter, expected) ->

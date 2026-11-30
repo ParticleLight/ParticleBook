@@ -128,6 +128,25 @@ object ReadingProgress {
         }
     }
 
+    /**
+     * 漫画（CBZ / CBR）：页码当进度，locator 用 [ReaderLocator.Scroll] 记百分比。
+     *
+     * 为什么不用 Pdf 那种 locator：漫画阅读器是连续横滑，「位置」本质是「读到第几页 / 共几页」，
+     * 百分比才能让书架 Hero 的进度条与 fraction 一致。页码仍单独落 page 列，恢复时 [savedPage]
+     * 直接给出页码 —— 从百分比反算会因四舍五入跳页（100 页的书里第 7 页反算成 6.06 → 6）。
+     *
+     * 单页漫画记 0f：pages == 1 时 index / (pages - 1) 是 0/0，NaN 会让进度条画不出来。
+     *
+     * 调 [pageObserver]：漫画确实按页翻，阅读统计按翻页口径算（与 PDF 一致，不像文本那样按段落）。
+     */
+    fun saveComicProgress(context: Context, bookId: Long, page: Int, pages: Int) {
+        if (pages <= 0) return
+        val index = page.coerceIn(0, pages - 1)
+        val percent = comicProgressPercent(index, pages)
+        pageObserver?.invoke(bookId, index)
+        save(bookId, ReaderLocator.Scroll(percent), index, pages)
+    }
+
     private fun save(
         bookId: Long,
         locator: ReaderLocator,
@@ -195,6 +214,16 @@ object ReadingProgress {
         return LibraryRuntime.repository(context)
     }
 }
+
+/**
+ * 漫画页码 → 书架百分比：第 0 页 0%，最后一页 100%，中间线性。
+ *
+ * 单页漫画固定 0f —— `index / (pages - 1)` 在 pages == 1 时是 0/0，NaN 会让进度条画不出来。
+ * 独立成纯函数是为了能在 JVM 单测里钉住边界（0 页、1 页、越界页码），不必起 Robolectric 去调
+ * [ReadingProgress.saveComicProgress]。
+ */
+internal fun comicProgressPercent(index: Int, pages: Int): Float =
+    if (pages <= 1) 0f else index.coerceIn(0, pages - 1).toFloat() / (pages - 1)
 
 /** Legacy fixture keys; runtime never accesses them outside migration. */
 internal fun progressKeys(bookId: Long): List<String> =

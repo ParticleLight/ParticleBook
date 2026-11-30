@@ -77,8 +77,10 @@ import app.particlebook.android.reader.ReaderAnnotation
 import app.particlebook.android.reader.ReaderAnnotationType
 import app.particlebook.android.reader.ReaderLocator
 import app.particlebook.android.reader.export.AnnotationExportPlanner
+import app.particlebook.android.reader.docx.DocxParser
 import app.particlebook.android.reader.fb2.Fb2Parser
 import app.particlebook.android.reader.html.HtmlTextExtractor
+import app.particlebook.android.reader.mobi.MobiParser
 import app.particlebook.android.reader.text.TextAnnotations
 import app.particlebook.android.reader.text.TextDocument
 import app.particlebook.android.reader.text.TextDocumentParser
@@ -98,6 +100,8 @@ import app.particlebook.android.reader.tts.TtsSentence
 import app.particlebook.android.ui.data.Book
 import app.particlebook.android.ui.data.BookFormat
 import app.particlebook.android.ui.data.ReadingProgress
+import app.particlebook.android.ui.data.nativeReadableFormats
+import java.util.Locale
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -154,7 +158,7 @@ internal fun TextReaderScreen(
     val savedProgress = remember(book.id, book.filePath) { ReadingProgress.snapshot(book.id) }
 
     var document by remember(book.filePath) { mutableStateOf<TextDocument?>(null) }
-    var failure by remember(book.filePath) { mutableStateOf<String?>(null) }
+    var failure by remember(book.filePath) { mutableStateOf<TextOpenFailure?>(null) }
     var settingsOpen by remember { mutableStateOf(false) }
     var searchOpen by remember(book.filePath) { mutableStateOf(false) }
     var tocOpen by remember(book.filePath) { mutableStateOf(false) }
@@ -221,13 +225,14 @@ internal fun TextReaderScreen(
         onDispose { ttsPlayback.shutdown() }
     }
 
-    // 打开：读字节 → 解码（BOM/UTF-8/GB18030）→ 按格式分段，整块放 IO，主线程只接结果。
+    // 打开：按格式解析（文本类先解码，容器格式交给各自解析器）→ 统一段落模型，整块放 IO。
+    // 失败只落到 failure 状态：解析器抛什么都不能穿到主线程，否则一本坏书就是一个崩溃。
     LaunchedEffect(book.filePath) {
         val loaded = withContext(Dispatchers.IO) {
             runCatching { openDocument(File(book.filePath), book.format) }
         }
         loaded.onSuccess { document = it }
-            .onFailure { failure = it.message ?: "读取文件失败" }
+            .onFailure { failure = describeOpenFailure(book.title, book.format, it) }
     }
 
     val paragraphCount = document?.paragraphs?.size ?: 0
@@ -944,10 +949,11 @@ internal fun TextReaderScreen(
                 .padding(innerPadding),
         ) {
             val current = document
+            val openFailure = failure
             when {
-                failure != null -> TextReaderMessage(
-                    title = "打不开这个文件",
-                    detail = failure ?: "",
+                openFailure != null -> TextReaderMessage(
+                    title = openFailure.title,
+                    detail = openFailure.detail,
                     onBack = leaveReader,
                 )
 
@@ -1260,12 +1266,21 @@ private const val SearchDebounceMillis = 180L
 private const val ParagraphProgressUnit = "本段"
 
 /**
- * 打开前允许的最大文件字节数。
+ * 纯文本类（TXT / Markdown / FB2 / HTML）打开前允许的最大文件字节数。
  *
  * 解码器的字符上限是 4M（[TextFileDecoder.MAX_TEXT_CHARS]），按 UTF-8 最多 4 字节/字符算约 16 MB，
  * 这里留一点余量。真正的意义是**在 readBytes 之前**就拦住超大文件，而不是读到内存里再截断。
  */
 private const val MaxTextFileBytes = 24L * 1024 * 1024
+
+/**
+ * 容器格式（MOBI / AZW3 / DOCX）的上限。
+ *
+ * 这类文件不整块解码：解析器按记录 / zip 部件流式读，24 MB 的文本门槛会把正常带插图的书挡在外面
+ * （一部带图的 DOCX 很容易过 30 MB）。上限仍然要有——几百 MB 的扫描件塞进解析器只会换来一次 OOM，
+ * 不如在这里给一句「文件太大」。
+ */
+private const val MaxContainerFileBytes = 256L * 1024 * 1024
 
 /** 正文最大行宽：平板上正文铺满会一行上千像素，读起来像海报。 */
 private val TextColumnMaxWidth = 760.dp
@@ -1526,42 +1541,154 @@ private fun TextReaderMessage(title: String, detail: String, onBack: () -> Unit)
 }
 
 /**
- * 打开文本类书籍：先按 BOM/编码猜解出字符串，再按格式选解析器。
+ * 打开书籍并投影成统一的 [TextDocument]：每条格式路径的差别只在「怎么得到段落」。
  *
- * - TXT：空行分段、段内软换行折成空格；
+ * - TXT：按 BOM/编码解码后空行分段、段内软换行折成空格；
  * - Markdown：空行分段、保留段内换行、识别 # 标题；
- * - FB2：交给 [Fb2Parser] 从 XML 里取出章节标题、正文段落与内嵌图片，再经
- *   [TextDocumentParser.fromParagraphs] 统一切分与偏移计算；
- * - HTML：交给 [HtmlTextExtractor] 剥掉标签取出标题、段落与插图（相对路径按本书目录解析），
- *   同样经 fromParagraphs 归一。
+ * - FB2：交给 [Fb2Parser] 从 XML 里取出章节标题、正文段落与内嵌图片；
+ * - HTML：交给 [HtmlTextExtractor] 剥掉标签取出标题、段落与插图（相对路径按本书目录解析）；
+ * - MOBI / AZW3：交给 [MobiParser]（PalmDOC 解压 / KF8 的 zip 骨架都在它内部）；
+ * - DOCX：交给 [DocxParser]（SAX 读 OOXML，表格已拍平成段落）。
  *
- * 四条路最终都得到同一个 [TextDocument]，所以阅读器、搜索与进度链路对格式零分叉。
+ * 六条路最终都得到同一个 [TextDocument]，所以阅读、进度、标注、搜索对格式零分叉。
+ *
+ * 异常一律翻译成三类带类型的信息（过大 / 暂不支持 / 解析失败），由 [describeOpenFailure]
+ * 决定文案：调用方在协程里跑这个函数，抛什么都不能穿到主线程。
  */
 private fun openDocument(file: File, format: BookFormat): TextDocument {
-    // 先按字节拦一道：解码器的字符上限是在**已经读进内存并解码之后**才截断的，
+    // 先按字节拦一道：文本类的解码器上限是在**已经读进内存并解码之后**才截断的，
     // 一本几十 MB 的「合集」txt 会先把整个 ByteArray 和完整解码串塞进堆，中低端机直接 OOM。
     val bytes = file.length()
-    if (bytes > MaxTextFileBytes) {
-        error(
-            "这个文件有 " + (bytes / (1024 * 1024)) + " MB，超过 " +
-                (MaxTextFileBytes / (1024 * 1024)) + " MB 上限，暂时打不开；可以先在电脑上拆分或转成 EPUB。",
-        )
-    }
-    val text = TextFileDecoder.decode(file.readBytes()).text
-    return when (format) {
-        BookFormat.Fb2 -> {
-            val document = Fb2Parser.parse(text)
-            TextDocumentParser.fromParagraphs(
-                document.paragraphs.map { TextParagraph(it.text, it.headingLevel, it.image) },
-            )
-        }
+    val limit = textDocumentByteLimit(format)
+    if (bytes > limit) throw TextFileTooLargeException(bytes, limit)
+    return try {
+        when (format) {
+            // 容器格式：解析器自己读文件，不要先 decode 成字符串（那是二进制）。
+            BookFormat.Mobi, BookFormat.Azw3 ->
+                TextDocumentParser.fromParagraphs(MobiParser.parse(file).paragraphs)
 
-        // baseDir 给 img 的相对路径用：书导入时文件与图片一起复制到书架目录，
-        // 相对路径就是相对「这本书所在的目录」。
-        BookFormat.Html -> TextDocumentParser.fromParagraphs(
-            HtmlTextExtractor.extract(text, baseDir = file.parentFile),
-        )
-        BookFormat.Markdown -> TextDocumentParser.parse(text, markdown = true)
-        else -> TextDocumentParser.parse(text, markdown = false)
+            BookFormat.Docx ->
+                TextDocumentParser.fromParagraphs(DocxParser.parse(file).paragraphs)
+
+            BookFormat.Fb2 -> {
+                val text = TextFileDecoder.decode(file.readBytes()).text
+                val document = Fb2Parser.parse(text)
+                TextDocumentParser.fromParagraphs(
+                    document.paragraphs.map { TextParagraph(it.text, it.headingLevel, it.image) },
+                )
+            }
+
+            // baseDir 给 img 的相对路径用：书导入时文件与图片一起复制到书架目录，
+            // 相对路径就是相对「这本书所在的目录」。
+            BookFormat.Html -> {
+                val text = TextFileDecoder.decode(file.readBytes()).text
+                TextDocumentParser.fromParagraphs(
+                    HtmlTextExtractor.extract(text, baseDir = file.parentFile),
+                )
+            }
+
+            BookFormat.Markdown ->
+                TextDocumentParser.parse(TextFileDecoder.decode(file.readBytes()).text, markdown = true)
+
+            BookFormat.Text ->
+                TextDocumentParser.parse(TextFileDecoder.decode(file.readBytes()).text, markdown = false)
+
+            // 走到这里说明格式有自己的阅读器却没接进文本链路（PDF / EPUB / 漫画），
+            // 或者根本是未知格式。绝不能退化成「按纯文本解码」——那会把二进制解成一屏乱码，
+            // 用户还以为书坏了。显式抛「暂不支持」，由错误屏说清楚。
+            BookFormat.Pdf, BookFormat.Epub, BookFormat.Cbz, BookFormat.Cbr, BookFormat.Unsupported ->
+                throw TextFormatNotSupportedException(format)
+        }
+    } catch (tooLarge: TextFileTooLargeException) {
+        throw tooLarge
+    } catch (unsupported: TextFormatNotSupportedException) {
+        throw unsupported
+    } catch (error: Exception) {
+        // 解析器的异常类型五花八门（MobiParseException / DocxParseException / ZipException /
+        // SAXException…），统一包成「解析失败」并保留原始原因，日志与错误屏都能看出是哪一步坏的。
+        throw TextParseException(format, error)
     }
 }
+
+/**
+ * 本格式允许打开的最大字节数。
+ *
+ * 纯文本类必须整块读进内存再解码，所以卡 24 MB；容器格式由解析器流式读，门槛放宽到 256 MB。
+ * 写成函数而不是就地判断，是为了让 JVM 单测能直接锁住「哪些格式按文本门槛、哪些按容器门槛」。
+ */
+internal fun textDocumentByteLimit(format: BookFormat): Long = when (format) {
+    BookFormat.Mobi, BookFormat.Azw3, BookFormat.Docx -> MaxContainerFileBytes
+    else -> MaxTextFileBytes
+}
+
+/** 文件超过本格式的打开上限；单独成类型，错误屏才能说「文件过大」而不是「解析失败」。 */
+internal class TextFileTooLargeException(val bytes: Long, val limitBytes: Long) :
+    Exception("file is " + bytes + " bytes, limit is " + limitBytes)
+
+/** 该格式有自己的阅读器，但不走文本链路（PDF / EPUB / 漫画 / 未知）。 */
+internal class TextFormatNotSupportedException(val format: BookFormat) :
+    Exception("format " + format.raw + " is not handled by the text reader")
+
+/** 解析器报错（坏文件、容器不认识、加密等）；原始异常留在 cause 里。 */
+internal class TextParseException(val format: BookFormat, cause: Throwable) :
+    Exception(cause.message, cause)
+
+/**
+ * 错误屏的呈现模型：标题 + 正文。
+ *
+ * 标题统一成「无法打开《书名》」，正文以「类别：原因」开头 —— 类别（解析失败 / 暂不支持 /
+ * 文件过大 / 读取失败）才是用户能据此决定下一步的信息，原因给的是细节。
+ */
+internal data class TextOpenFailure(val title: String, val detail: String)
+
+/**
+ * 把打开失败翻译成两行用户能读的文案。
+ *
+ * 分类而不是直接展示 exception.message：解析器的 message 是给开发者看的
+ * （"MOBI_PARSE: ..."），而「暂不支持」和「这本书坏了」对用户是两件完全不同的事 ——
+ * 前者无论怎么重试都没用，后者换一本就行。
+ */
+internal fun describeOpenFailure(
+    bookTitle: String,
+    format: BookFormat,
+    error: Throwable,
+): TextOpenFailure {
+    val title = "无法打开《" + bookTitle + "》"
+    return when (error) {
+        is TextFileTooLargeException -> TextOpenFailure(
+            title = title,
+            detail = "文件过大：有 " + megabytesLabel(error.bytes) + "，超过 " +
+                megabytesLabel(error.limitBytes) + " 上限。可以先在电脑上拆分，或转成 EPUB / PDF 再导入。",
+        )
+
+        is TextFormatNotSupportedException -> TextOpenFailure(
+            title = title,
+            detail = "暂不支持：" + error.format.label + " 格式没有接入文本阅读器。" +
+                "当前支持的格式有 " + nativeReadableFormats() + "。",
+        )
+
+        is TextParseException -> TextOpenFailure(
+            title = title,
+            detail = "解析失败：" + reasonOf(error) + "。文件可能已损坏，或不是有效的 " +
+                format.label + " 文件。",
+        )
+
+        else -> TextOpenFailure(
+            title = title,
+            detail = "读取失败：" + reasonOf(error) + "。",
+        )
+    }
+}
+
+/** 取最内层可读原因：解析器常把真实原因放在 cause 里，外层只有一句笼统的话。 */
+private fun reasonOf(error: Throwable): String {
+    // 先把整条因果链摊开：既要用最内层的 message，也要在最内层没 message 时用它的类名
+    // （"IllegalStateException" 至少能定位到是哪一层坏的，外层类名永远是包装类）。
+    val chain = generateSequence(error) { it.cause }.toList()
+    val reason = chain.mapNotNull { it.message?.trim()?.takeIf(String::isNotEmpty) }.lastOrNull()
+    return reason ?: chain.last().javaClass.simpleName ?: "未知原因"
+}
+
+/** 字节数 → "12.3 MB"，与书架的体积显示同一套单位。 */
+private fun megabytesLabel(bytes: Long): String =
+    String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))

@@ -37,6 +37,12 @@
                 <data android:mimeType="application/fb2" />
                 <data android:mimeType="text/html" />
                 <data android:mimeType="application/xhtml+xml" />
+                <!-- MOBI / AZW3 / DOCX / CBZ / CBR：MIME 与 BookFormat.mime 一一对应，少一条系统就不会把我们列进候选。 -->
+                <data android:mimeType="application/x-mobipocket-ebook" />
+                <data android:mimeType="application/vnd.amazon.ebook" />
+                <data android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+                <data android:mimeType="application/vnd.comicbook+zip" />
+                <data android:mimeType="application/vnd.comicbook-rar" />
             </intent-filter>
         </activity>
     </application>

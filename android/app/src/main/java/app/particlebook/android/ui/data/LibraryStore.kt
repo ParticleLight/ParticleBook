@@ -38,6 +38,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.coroutineContext
 
@@ -1019,7 +1020,8 @@ class LibraryStore(
             runCatching { temp.delete() }
             throw throwable
         }
-        return CopiedFile(destination, displayName)
+        // 无扩展名/未知 MIME 的文本：落地后按内容补回真扩展名，否则冷启孤儿扫描永远漏掉这类书。
+        return CopiedFile(retargetUnknownExtension(destination, format), displayName)
     }
 
     /** provider 的 DISPLAY_NAME 优先；file:// 或 provider 不提供名字时，从 URI path 末段回退。 */
@@ -1579,7 +1581,12 @@ internal fun zlibRemovalTags(removed: List<Book>): Set<String> =
 internal fun libraryCopyFileName(prefix: String, extension: String, millis: Long, uuid: String): String =
     prefix + "-" + millis + "-" + uuid.lowercase(Locale.US).take(8) + "." + extension
 
-/** 扩展名只保留字母数字并限长，避免异常/恶意的 SAF DISPLAY_NAME 带出路径分隔符。 */
+/**
+ * 扩展名只保留字母数字并限长，避免异常/恶意的 SAF DISPLAY_NAME 带出路径分隔符。
+ *
+ * 原名给不出扩展名时按格式补一个：冷启孤儿扫描是**按扩展名白名单**认书的，
+ * 补错（例如新格式一律补 .bin）会让这类文件永远扫不回来。
+ */
 internal fun sanitizeCopyExtension(rawExtension: String, format: BookFormat): String {
     val safe = rawExtension.lowercase(Locale.US).filter { it.isLetterOrDigit() }.take(8)
     return safe.ifEmpty {
@@ -1590,6 +1597,11 @@ internal fun sanitizeCopyExtension(rawExtension: String, format: BookFormat): St
             BookFormat.Markdown -> "md"
             BookFormat.Fb2 -> "fb2"
             BookFormat.Html -> "html"
+            BookFormat.Mobi -> "mobi"
+            BookFormat.Azw3 -> "azw3"
+            BookFormat.Docx -> "docx"
+            BookFormat.Cbz -> "cbz"
+            BookFormat.Cbr -> "cbr"
             BookFormat.Unsupported -> "bin"
         }
     }
@@ -1599,28 +1611,63 @@ internal fun sanitizeCopyExtension(rawExtension: String, format: BookFormat): St
 private const val BACKSLASH_CHAR_CODE = 92
 
 /**
- * 导入格式判定：沿用原顺序（PDF/EPUB/FB2/HTML/Markdown/Text）与扩展名/MIME 优先级，
- * 并补齐 AndroidManifest.xml 已声明的 MIME 别名。纯字符串函数，JVM 单测不依赖 Android framework。
+ * 导入格式判定：**扩展名优先，MIME 兜底**。
+ *
+ * 顺序不能反。MIME 是 provider 按自己那张表猜的：同一份 .cbz 在不同 ROM 上会被报成
+ * application/zip、application/vnd.comicbook+zip 或 application/octet-stream；而扩展名是用户
+ * 看得见、也决定复制进书架后文件名的那一层。旧实现把两者塞进同一个 when 按格式顺序匹配，
+ * 于是「MIME 报 text/plain 的 .md」会被前面的分支抢走，也不满足这里要的优先级。
+ *
+ * 纯字符串函数，JVM 单测不依赖 Android framework。
  */
 internal fun bookFormatForImport(displayName: String, mimeType: String?): BookFormat {
     val extension = displayName.substringAfterLast('.', "").lowercase(Locale.US)
-    val mime = mimeType?.lowercase(Locale.US)
-    return when {
-        extension == "pdf" || mime == "application/pdf" -> BookFormat.Pdf
-        extension == "epub" || mime == "application/epub+zip" -> BookFormat.Epub
-        extension == "fb2" ||
-            mime == "application/x-fictionbook+xml" ||
-            mime == "application/fb2" -> BookFormat.Fb2
-        // HTML 的通用 MIME 只有 text/html；xhtml 与 html 视为同一格式。
-        extension == "html" || extension == "htm" || extension == "xhtml" ||
-            mime == "text/html" || mime == "application/xhtml+xml" -> BookFormat.Html
-        // 纯文本没有魔数：扩展名优先，MIME 兜底（md 先于 txt，因为通用 MIME 都是 text/plain）。
-        extension == "md" || extension == "markdown" ||
-            mime == "text/markdown" || mime == "text/x-markdown" -> BookFormat.Markdown
-        extension == "txt" || extension == "text" ||
-            mime == "text/plain" -> BookFormat.Text
-        else -> BookFormat.Unsupported
+    return formatByExtension(extension) ?: formatByMime(mimeType?.lowercase(Locale.US))
+}
+
+/**
+ * 扩展名 → 格式；未知扩展名返回 null，让调用方决定接着看 MIME 还是看文件内容。
+ *
+ * 与 [textFormatByExtension] 共用文本类别名（.text / .markdown），避免同一份别名表写两处后分叉。
+ */
+internal fun formatByExtension(extension: String): BookFormat? {
+    textFormatByExtension(extension)?.let { return it }
+    return when (extension.lowercase(Locale.US)) {
+        "pdf" -> BookFormat.Pdf
+        "epub" -> BookFormat.Epub
+        "fb2" -> BookFormat.Fb2
+        "html", "htm", "xhtml" -> BookFormat.Html
+        "mobi" -> BookFormat.Mobi
+        // .azw 是同一 PalmDOC 容器的旧扩展名，按 MOBI 读；.azw3 才是 KF8。
+        "azw" -> BookFormat.Mobi
+        "azw3" -> BookFormat.Azw3
+        "docx" -> BookFormat.Docx
+        "cbz" -> BookFormat.Cbz
+        "cbr" -> BookFormat.Cbr
+        else -> null
     }
+}
+
+/**
+ * MIME → 格式，只在扩展名给不出结论时使用。
+ *
+ * 刻意不认 application/zip 与 application/vnd.rar：这两个太宽（安装包、普通压缩包都算），
+ * 映射成 CBZ/CBR 会把任意 zip 送进漫画阅读器。真漫画有各自专用的 comicbook MIME。
+ */
+private fun formatByMime(mime: String?): BookFormat = when (mime) {
+    "application/pdf" -> BookFormat.Pdf
+    "application/epub+zip" -> BookFormat.Epub
+    "application/x-fictionbook+xml", "application/fb2" -> BookFormat.Fb2
+    // HTML 的通用 MIME 只有 text/html；xhtml 与 html 视为同一格式。
+    "text/html", "application/xhtml+xml" -> BookFormat.Html
+    "text/markdown", "text/x-markdown" -> BookFormat.Markdown
+    "text/plain" -> BookFormat.Text
+    "application/x-mobipocket-ebook" -> BookFormat.Mobi
+    "application/vnd.amazon.ebook" -> BookFormat.Azw3
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> BookFormat.Docx
+    "application/vnd.comicbook+zip", "application/x-cbz" -> BookFormat.Cbz
+    "application/vnd.comicbook-rar", "application/x-cbr" -> BookFormat.Cbr
+    else -> BookFormat.Unsupported
 }
 
 /**
@@ -1757,17 +1804,74 @@ internal fun isHtmlFile(file: File): Boolean {
     return extension == "html" || extension == "htm" || extension == "xhtml"
 }
 
+/** PalmDB 头长度：type/creator 在偏移 60..67，记录数在偏移 76..77，78 字节足够两者。 */
+private const val PALM_HEADER_BYTES = 78
+
+/**
+ * Kindle 家族内容判定：PalmDB 头的 type/creator（偏移 60 起 8 字节）是 BOOKMOBI 或 TEXtREAd。
+ *
+ * MOBI、AZW3（KF8）以及未压缩的 PalmDOC 共用这套签名，所以这里只能回答「是 Kindle 容器」，
+ * 具体是哪一个由扩展名决定。反过来说，正是有了这条签名，「改了后缀或没有后缀的 .mobi」
+ * 才不会被当成 [BookFormat.Unsupported] 挡在书架外。
+ */
+internal fun looksLikeMobi(file: File): Boolean = runCatching {
+    if (!file.isFile || file.length() < PALM_HEADER_BYTES) return@runCatching false
+    val head = file.inputStream().use { input ->
+        ByteArray(PALM_HEADER_BYTES).also { input.read(it) }
+    }
+    // "BOOKMOBI"（MOBI / KF8）与 "TEXtREAd"（PalmDOC）都按 Kindle 家族认。
+    libraryStartsWithAt(head, 60, 0x42, 0x4F, 0x4F, 0x4B, 0x4D, 0x4F, 0x42, 0x49) ||
+        libraryStartsWithAt(head, 60, 0x54, 0x45, 0x58, 0x74, 0x52, 0x45, 0x41, 0x64)
+}.getOrDefault(false)
+
+/**
+ * RAR 签名（.cbr）：Rar! 0x1A 0x07 —— RAR4 后跟 0x00、RAR5 后跟 0x01 0x00，前 6 字节一致。
+ *
+ * 只看签名，不解析块结构：漫画包动辄上百 MB，为了「是否完整」把整包块头走一遍不划算。
+ */
+internal fun libraryIsRar(header: ByteArray): Boolean =
+    libraryStartsWith(header, 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07)
+
+/**
+ * PalmDB 记录表完整性：记录数必须为正，且每条记录的偏移都落在文件内并单调递增。
+ *
+ * 截断的 .mobi 往往保留完整的 78 字节头，但最后几条记录的偏移已经越过文件末尾；
+ * 只校验偏移落点与单调性就能把这类残包判成 CORRUPT，不必解压正文。
+ */
+private fun libraryPalmDocLooksComplete(raf: RandomAccessFile, size: Long): Boolean {
+    val header = libraryReadBytes(raf, 0L, PALM_HEADER_BYTES)
+    if (header.size < PALM_HEADER_BYTES) return false
+    // PalmDB 的 numRecords 与记录偏移都是**大端**（ZIP 那套小端读取不能复用）。
+    val records = libraryBeU16(header, 76)
+    if (records <= 0) return false
+    val tableBytes = records * 8
+    val table = libraryReadBytes(raf, PALM_HEADER_BYTES.toLong(), tableBytes)
+    if (table.size < tableBytes) return false
+    var previous = -1L
+    for (index in 0 until records) {
+        val offset = libraryBeU32(table, index * 8)
+        if (offset <= 0L || offset >= size) return false
+        if (offset < previous) return false
+        previous = offset
+    }
+    return true
+}
+
 /**
  * 读文件头判断书籍类型：扩展名给得出结论就按扩展名校验内容，给不出结论才看魔数。
  *
  * 不能无条件「魔数优先」：内容是 ZIP 的 .txt（或下载中断的残包改错后缀）一旦被魔数抢先判成
  * EPUB 就会进书架、打开必失败。反过来 .epub / .pdf 扩展名但文件头不对的直接否掉，冷启扫描
  * 不会把它登记成书。文本类扩展名不再回退魔数——含 NUL 的 .txt 是伪装，不是 EPUB。
+ *
+ * 新格式的校验强度按「判错的代价」分档：DOCX / CBZ 只认 zip 容器头（两者内部结构差异要开包才看得
+ * 出来，而扩展名已经说明是哪一种）；CBR 认 RAR 签名；MOBI / AZW3 认 PalmDB 的 type/creator。
  */
 internal fun sniffBookFormat(file: File): BookFormat? = runCatching {
-    val header = file.inputStream().use { input -> ByteArray(4).also { input.read(it) } }
+    val header = file.inputStream().use { input -> ByteArray(8).also { input.read(it) } }
     val isZip = header.size >= 2 && libraryStartsWith(header, 0x50, 0x4B)
     val isPdf = header.size >= 4 && libraryStartsWith(header, 0x25, 0x50, 0x44, 0x46)
+    val isRar = libraryIsRar(header)
     val extension = file.extension.lowercase(Locale.US)
     val textFormat = textFormatByExtension(extension)
     when {
@@ -1777,6 +1881,12 @@ internal fun sniffBookFormat(file: File): BookFormat? = runCatching {
         textFormat != null -> if (looksLikePlainText(file)) textFormat else null
         extension == "epub" -> if (isZip) BookFormat.Epub else null
         extension == "pdf" -> if (isPdf) BookFormat.Pdf else null
+        extension == "docx" -> if (isZip) BookFormat.Docx else null
+        extension == "cbz" -> if (isZip) BookFormat.Cbz else null
+        extension == "cbr" -> if (isRar) BookFormat.Cbr else null
+        // .azw 与 .mobi 是同一容器；.azw3 的 KF8 也用 PalmDB 签名，靠扩展名区分。
+        extension == "mobi" || extension == "azw" -> if (looksLikeMobi(file)) BookFormat.Mobi else null
+        extension == "azw3" -> if (looksLikeMobi(file)) BookFormat.Azw3 else null
         isPdf -> BookFormat.Pdf
         isZip -> BookFormat.Epub
         else -> null
@@ -1786,11 +1896,9 @@ internal fun sniffBookFormat(file: File): BookFormat? = runCatching {
 /** 冷启扫描候选：_pb_files 下的普通文件、扩展名受支持、且内容确实像对应格式。 */
 internal fun isRecoverableLibraryFile(file: File): Boolean {
     if (!file.isFile || file.isHidden) return false
-    // 白名单与导入/嗅探共用同一份扩展名表，避免 .markdown / .text 能导入却扫不回来。
-    val extension = file.extension.lowercase(Locale.US)
-    val known = extension == "epub" || extension == "pdf" || extension == "fb2" ||
-        isHtmlFile(file) || textFormatByExtension(extension) != null
-    if (!known) return false
+    // 白名单直接复用导入侧的扩展名表：新增格式只改 formatByExtension 一处，
+    // 不会再出现「能导入却扫不回来」（.markdown / .text 当年就是这么漏的）。
+    if (formatByExtension(file.extension) == null) return false
     return sniffBookFormat(file) != null
 }
 
@@ -1844,6 +1952,17 @@ internal fun classifyImportedFile(file: File): ImportedFileIntegrity {
                     } else {
                         ImportedFileIntegrity.CORRUPT
                     }
+                // Kindle（MOBI / AZW3）：PalmDB 记录表本身可做结构校验，截断包通常只剩头部、
+                // 记录偏移越过文件末尾，因此这里能像 ZIP 一样给出 CORRUPT，而不只是签名比对。
+                looksLikeMobi(file) ->
+                    if (libraryPalmDocLooksComplete(raf, size)) {
+                        ImportedFileIntegrity.COMPLETE
+                    } else {
+                        ImportedFileIntegrity.CORRUPT
+                    }
+                // RAR（.cbr）：没有便宜的尾部校验（RAR4/RAR5 的结束块位置不固定），只认固定签名。
+                // 因此永不判 CORRUPT —— 这条规则只用来「承认它可用」，不会被拿去删旧副本。
+                libraryIsRar(header) -> ImportedFileIntegrity.COMPLETE
                 // FB2 的结构证据就是根元素本身。
                 file.extension.lowercase(Locale.US) == "fb2" && looksLikeFb2(file) ->
                     ImportedFileIntegrity.COMPLETE
@@ -1908,7 +2027,11 @@ internal fun quarantineRepointedCompleteFile(file: File): File? {
 }
 
 private fun libraryStartsWith(bytes: ByteArray, vararg prefix: Int): Boolean =
-    bytes.size >= prefix.size && prefix.indices.all { (bytes[it].toInt() and 0xFF) == prefix[it] }
+    libraryStartsWithAt(bytes, 0, *prefix)
+
+private fun libraryStartsWithAt(bytes: ByteArray, offset: Int, vararg prefix: Int): Boolean =
+    bytes.size >= offset + prefix.size &&
+        prefix.indices.all { (bytes[offset + it].toInt() and 0xFF) == prefix[it] }
 
 private fun libraryPdfHasEof(raf: RandomAccessFile, size: Long): Boolean {
     val tailLength = minOf(size, 2_048L).toInt()
@@ -1963,6 +2086,16 @@ private fun libraryReadBytes(raf: RandomAccessFile, position: Long, length: Int)
 
 private fun libraryU16(bytes: ByteArray, offset: Int): Int =
     (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+
+/** PalmDB（MOBI / AZW3）的字段是大端；与 ZIP 的小端读取分开，避免把记录数读成天文数字。 */
+private fun libraryBeU16(bytes: ByteArray, offset: Int): Int =
+    ((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)
+
+private fun libraryBeU32(bytes: ByteArray, offset: Int): Long =
+    ((bytes[offset].toLong() and 0xFFL) shl 24) or
+        ((bytes[offset + 1].toLong() and 0xFFL) shl 16) or
+        ((bytes[offset + 2].toLong() and 0xFFL) shl 8) or
+        (bytes[offset + 3].toLong() and 0xFFL)
 
 private fun libraryU32(bytes: ByteArray, offset: Int): Long =
     (bytes[offset].toLong() and 0xFFL) or
@@ -3221,26 +3354,95 @@ internal fun freshBookId(used: MutableSet<Long>): Long {
     return candidate
 }
 
-/** 下载文件的格式：先看扩展名（含 TXT / Markdown / FB2 / HTML），再看文件头（%PDF / PK）。 */
+/**
+ * 登记书籍时的格式判定：扩展名优先，扩展名给不出结论才看内容。
+ *
+ * 内容兜底不是可选项。SAF 有时根本给不出扩展名（DISPLAY_NAME 是「未命名」或纯数字），这类文件
+ * 复制进书架时只能补成 .bin，只按扩展名判就会被打成 [BookFormat.Unsupported] ——
+ * 一本完全正常的 TXT 在书架上变成「暂不支持」，这正是本轮要修的缺陷。改了后缀的 .mobi /
+ * .docx 也顺带能被救回来。
+ *
+ * 兜底顺序按「误判代价」排：先认绝不可能同时是文本的媒体签名，再按 Kindle、PDF、zip 容器
+ * （开包看结构）、FB2、HTML 依次判，最后才落到纯文本 —— 纯文本的判据最松（前 8 KiB 无 NUL），
+ * 放在前面会把什么二进制都吃掉。
+ */
 internal fun detectBookFormat(file: File): BookFormat {
-    textFormatByExtension(file.extension)?.let { return it }
-    when (file.extension.lowercase(Locale.US)) {
-        "fb2" -> return BookFormat.Fb2
-        "html", "htm", "xhtml" -> return BookFormat.Html
-        "pdf" -> return BookFormat.Pdf
-        "epub" -> return BookFormat.Epub
-    }
+    formatByExtension(file.extension)?.let { return it }
     val header = runCatching {
-        file.inputStream().use { input -> ByteArray(4).also { input.read(it) } }
-    }.getOrNull()
-    return if (header != null && header.size >= 4 &&
-        header[0] == 0x25.toByte() && header[1] == 0x50.toByte() &&
-        header[2] == 0x44.toByte() && header[3] == 0x46.toByte()
-    ) {
-        BookFormat.Pdf
-    } else {
-        BookFormat.Unsupported
+        file.inputStream().use { input -> ByteArray(8).also { input.read(it) } }
+    }.getOrNull() ?: return BookFormat.Unsupported
+    if (libraryStartsWith(header, 0x25, 0x50, 0x44, 0x46)) return BookFormat.Pdf
+    if (libraryIsRar(header)) return BookFormat.Cbr
+    if (looksLikeMobi(file)) return BookFormat.Mobi
+    if (libraryLooksLikeMediaBinary(header)) return BookFormat.Unsupported
+    if (libraryStartsWith(header, 0x50, 0x4B)) {
+        return libraryZipBookFormat(file) ?: BookFormat.Unsupported
     }
+    if (looksLikeFb2(file)) return BookFormat.Fb2
+    if (looksLikeHtml(file)) return BookFormat.Html
+    if (looksLikePlainText(file)) return BookFormat.Text
+    return BookFormat.Unsupported
+}
+
+/**
+ * 已知的图片/音频/视频签名：命中就不该再往文本兜底。
+ *
+ * 纯文本判据只看「前 8 KiB 有没有 NUL」，而 JPEG / PNG / MP3 的头几 KiB 里经常一个 0x00 都没有；
+ * 少了这道闸，一张没有扩展名的封面图会被登记成一本书，打开是一屏乱码。
+ */
+private fun libraryLooksLikeMediaBinary(header: ByteArray): Boolean =
+    libraryStartsWith(header, 0xFF, 0xD8, 0xFF) || // JPEG
+        libraryStartsWith(header, 0x89, 0x50, 0x4E, 0x47) || // PNG
+        libraryStartsWith(header, 0x47, 0x49, 0x46, 0x38) || // GIF8
+        libraryStartsWith(header, 0x42, 0x4D) || // BMP
+        libraryStartsWith(header, 0x52, 0x49, 0x46, 0x46) || // RIFF（wav / webp / avi）
+        libraryStartsWith(header, 0x49, 0x44, 0x33) || // ID3（mp3）
+        libraryStartsWith(header, 0x4F, 0x67, 0x67, 0x53) || // OggS
+        libraryStartsWith(header, 0x66, 0x4C, 0x61, 0x43) || // fLaC
+        libraryStartsWith(header, 0x37, 0x7A, 0xBC, 0xAF) // 7z
+
+/** 漫画包里认的页图片后缀；判断「这个 zip 是不是一包图」用。 */
+private val COMIC_IMAGE_SUFFIXES =
+    listOf(".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif")
+
+/**
+ * 扩展名给不出结论的 zip：开包按内部结构认。
+ *
+ * 三种书共用 zip 容器，判据都便宜：DOCX 必有 word/document.xml，EPUB 必有 META-INF/container.xml，
+ * CBZ 则是「前两者都没有、但装的基本都是图片」。都不像时退回 EPUB —— 保持旧行为，
+ * 下载残包改错后缀的历史数据仍按 EPUB 处理，由完整性校验负责拦下。
+ */
+private fun libraryZipBookFormat(file: File): BookFormat? = runCatching {
+    ZipFile(file).use { zip ->
+        val names = zip.entries().asSequence().map { it.name }.toList()
+        val hasDocx = names.any { it == "word/document.xml" }
+        val hasEpub = names.any { it == "META-INF/container.xml" }
+        val images = names.count { name ->
+            val lower = name.lowercase(Locale.US)
+            COMIC_IMAGE_SUFFIXES.any { lower.endsWith(it) }
+        }
+        when {
+            hasDocx -> BookFormat.Docx
+            hasEpub -> BookFormat.Epub
+            // 允许夹一个 mimetype / ComicInfo.xml 之类的非图片条目。
+            images > 0 && images >= names.size - 1 -> BookFormat.Cbz
+            else -> BookFormat.Epub
+        }
+    }
+}.getOrNull()
+
+/**
+ * 复制时只能补 .bin 的文件（原名没扩展名、MIME 也不认识）落地后按内容改名成真扩展名。
+ *
+ * 冷启孤儿扫描按扩展名白名单认书：留着 .bin 的话，索引一旦丢失，这本完全正常的 TXT 就再也
+ * 扫不回来。只在内容能认出格式时改名；改名失败就保留 .bin，不影响阅读。
+ */
+internal fun retargetUnknownExtension(file: File, format: BookFormat): File {
+    if (format != BookFormat.Unsupported || !file.isFile) return file
+    val sniffed = detectBookFormat(file)
+    if (sniffed == BookFormat.Unsupported) return file
+    val renamed = File(file.parentFile, file.nameWithoutExtension + "." + sanitizeCopyExtension("", sniffed))
+    return if (renamed != file && file.renameTo(renamed)) renamed else file
 }
 
 private const val TAG = "PBLibrary"

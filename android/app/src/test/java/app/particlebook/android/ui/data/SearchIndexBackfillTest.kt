@@ -47,9 +47,28 @@ class SearchIndexBackfillTest {
             book(5, BookFormat.Html),
             book(6, BookFormat.Markdown),
             book(7, BookFormat.Unsupported),
+            book(8, BookFormat.Mobi),
+            book(9, BookFormat.Azw3),
+            book(10, BookFormat.Docx),
+            book(11, BookFormat.Cbz),
+            book(12, BookFormat.Cbr),
         )
 
-        assertEquals(listOf(1L, 2L, 3L, 4L, 5L, 6L), planIds(shelf))
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L, 6L, 8L, 9L, 10L), planIds(shelf))
+    }
+
+    @Test
+    fun planSkipsComicsBecauseTheyHaveNoTextLayer() {
+        val queried = ArrayList<Pair<SearchIndexFormat, Long>>()
+        val shelf = listOf(book(1, BookFormat.Cbz), book(2, BookFormat.Cbr), book(3, BookFormat.Docx))
+
+        SearchIndexBackfill.plan(shelf) { format, id ->
+            queried += format to id
+            false
+        }
+
+        // 漫画只有页图像：不排索引，也不白查一次 checkpoint。
+        assertEquals(listOf(SearchIndexFormat.Docx to 3L), queried)
     }
 
     @Test

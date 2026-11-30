@@ -120,6 +120,7 @@ import app.particlebook.android.ui.data.Book
 import app.particlebook.android.ui.data.BookFormat
 import app.particlebook.android.ui.data.LibraryStore
 import app.particlebook.android.ui.data.ReadingProgress
+import app.particlebook.android.ui.data.nativeReadableFormats
 import app.particlebook.android.ui.shelf.ShelfList
 import app.particlebook.android.ui.shelf.ShelfSelectionScope
 import kotlinx.coroutines.flow.collect
@@ -150,6 +151,11 @@ enum class FormatFilter(val bookFormat: BookFormat?) {
     Markdown(BookFormat.Markdown),
     Fb2(BookFormat.Fb2),
     Html(BookFormat.Html),
+    Mobi(BookFormat.Mobi),
+    Azw3(BookFormat.Azw3),
+    Docx(BookFormat.Docx),
+    Cbz(BookFormat.Cbz),
+    Cbr(BookFormat.Cbr),
     ;
 
     val label: String
@@ -838,7 +844,7 @@ internal fun LibraryScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = Spacing.screen, vertical = Spacing.xs),
                 )
-                // 格式项已有 5 个：窄屏 + 大字号时横向放不下，用 FlowRow 换行而不是压缩 chip。
+                // 格式项已有 12 个（全部 + 11 种可读格式）：窄屏 + 大字号时横向放不下，用 FlowRow 换行而不是压缩 chip。
                 FlowRow(
                     modifier = Modifier
                         .padding(horizontal = Spacing.screen)
@@ -910,10 +916,8 @@ internal fun LibraryScreen(
             onDismissRequest = { formatDialogOpen = false },
             title = { Text("支持的格式") },
             text = {
-                Text(
-                    "可原生阅读：EPUB、PDF、TXT、Markdown、FB2、HTML。" +
-                        "MOBI、AZW3、CBZ、CBR、DOCX 等格式可以导入书架，打开时会提示暂不支持。",
-                )
+                // 文案从 BookFormat 派生：新增格式时只改枚举，不再出现「枚举支持了、弹窗还说暂不支持」。
+                Text("可原生阅读：" + nativeReadableFormats() + "。" + "其余格式仍可导入书架，打开时会说明缺少哪个解析器。")
             },
             confirmButton = {
                 TextButton(onClick = { formatDialogOpen = false }) { Text("知道了") }

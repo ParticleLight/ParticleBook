@@ -28,8 +28,9 @@ import java.util.concurrent.ConcurrentHashMap
  *   都要抢 SQLite 的写锁；批量导入/书架连点会同时排进几十本，排队比并发便宜；
  * - 失败只写日志，绝不向上抛：索引是可重建的派生数据，不能影响阅读。
  *
- * 格式分发是这里唯一的格式知识：EPUB 走 [EpubSearchIndexer]，文本类走 [TextSearchIndexer]
- * + 对应 [SearchDocumentSource]，PDF 走 [PdfSearchIndexer] + PDFium 文本源。
+ * 格式分发是这里唯一的格式知识：EPUB 走 [EpubSearchIndexer]，文本类（TXT / Markdown / FB2 /
+ * HTML / MOBI / AZW3 / DOCX）走 [TextSearchIndexer] + 对应 [SearchDocumentSource]，
+ * PDF 走 [PdfSearchIndexer] + PDFium 文本源。漫画没有文本层，不在分发里 —— 见 [SearchIndexFormat]。
  */
 object SearchIndexing {
     private const val TAG = "PBIndexer"
@@ -88,6 +89,14 @@ object SearchIndexing {
             TextSearchIndexer(store, Fb2SearchDocumentSource).index(bookId, file)
         SearchIndexFormat.Html ->
             TextSearchIndexer(store, HtmlSearchDocumentSource).index(bookId, file)
+        // MOBI / AZW3 / DOCX 与文本类同一条链路：解析器产出段落流，索引只认段落。
+        // 解析器未接线时抛的是各自的 ParseException，会被 request() 的兜底 catch 记日志，不影响阅读。
+        SearchIndexFormat.Mobi ->
+            TextSearchIndexer(store, MobiSearchDocumentSource).index(bookId, file)
+        SearchIndexFormat.Azw3 ->
+            TextSearchIndexer(store, Azw3SearchDocumentSource).index(bookId, file)
+        SearchIndexFormat.Docx ->
+            TextSearchIndexer(store, DocxSearchDocumentSource).index(bookId, file)
         SearchIndexFormat.Pdf ->
             PdfSearchIndexer(store) { target ->
                 PdfiumAndroidTextSource.open(context, target, password = null, cacheLimit = PDF_PAGE_CACHE)

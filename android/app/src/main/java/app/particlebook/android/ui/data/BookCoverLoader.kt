@@ -8,6 +8,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.LruCache
+import app.particlebook.android.reader.comic.ComicArchiveFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
@@ -74,8 +75,13 @@ object BookCoverLoader {
             when (book.format) {
                 BookFormat.Pdf -> renderPdfCover(file)
                 BookFormat.Epub -> renderEpubCover(file)
-                // 文本类（含 FB2 / HTML）没有首屏可渲染的版面，退回书架占位封面（不缓存、不占磁盘）。
+                // 漫画：第 1 页就是封面，最贴近用户「这本书长什么样」的预期。
+                BookFormat.Cbz, BookFormat.Cbr -> renderComicCover(file)
+                // 文本类（含 FB2 / HTML）没有首屏可渲染的版面；MOBI / AZW3 的封面在 EXTH 里，
+                // 但解析契约不对外暴露封面，DOCX 也可能没有图片 —— 都退回书架占位封面
+                //（不缓存、不占磁盘）。
                 BookFormat.Text, BookFormat.Markdown, BookFormat.Fb2, BookFormat.Html,
+                BookFormat.Mobi, BookFormat.Azw3, BookFormat.Docx,
                 BookFormat.Unsupported -> null
             }
         }.onFailure {
@@ -210,6 +216,30 @@ object BookCoverLoader {
             }
         }
         return parts.joinToString("/")
+    }
+
+    // ---------------------------------------------------------------- 漫画
+
+    /**
+     * 漫画封面：取第 1 页图像。
+     *
+     * 漫画页常是 2000×3000 的扫描图，直接 decodeByteArray 会吃掉几十 MB 堆；先读边界算采样率，
+     * 再按「盖满 3:4」的尺寸解码，和 PDF 那条路同一套思路。pageBytes 返回 null（页面损坏 /
+     * 超过 ComicArchive.MAX_PAGE_BYTES）就当没有封面。
+     */
+    private fun renderComicCover(file: File): Bitmap? {
+        val bytes = ComicArchiveFactory.open(file).use { comic ->
+            if (comic.archive.pageCount <= 0) return null
+            comic.archive.pageBytes(0)
+        } ?: return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight)
+        }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+        return cropToCover(decoded)
     }
 
     // ---------------------------------------------------------------- 位图工具
