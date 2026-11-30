@@ -51,7 +51,7 @@ class EpubSearchIndexerTest {
         // 落库文本必须是分词后的版本，索引器不重复实现分词规则。
         assertEquals(app.particlebook.android.data.SearchTokenizer.indexText(first.rawText), first.indexedText)
 
-        val checkpoint = EpubIndexCheckpoint.decode(store.stateValue(EpubIndexCheckpoint.key("epub", 7L)))
+        val checkpoint = SearchIndexCheckpoint.decode(store.stateValue(SearchIndexCheckpoint.key("epub", 7L)))
         assertNotNull(checkpoint)
         assertEquals(1, checkpoint!!.algorithm)
         assertEquals(2, checkpoint.documentCount)
@@ -68,7 +68,7 @@ class EpubSearchIndexerTest {
 
         val first = indexer.index(1L, file) as EpubIndexResult.Indexed
         val snapshot = store.snapshot(1L)
-        val stateKey = EpubIndexCheckpoint.key("epub", 1L)
+        val stateKey = SearchIndexCheckpoint.key("epub", 1L)
         val stateValue = store.stateValue(stateKey)
 
         val second = indexer.index(1L, file) as EpubIndexResult.Skipped
@@ -116,14 +116,14 @@ class EpubSearchIndexerTest {
         copy.writeBytes(original.readBytes())
         check(copy.setLastModified(original.lastModified() + 60_000L)) { "cannot set mtime on " + copy }
 
-        val stateKey = EpubIndexCheckpoint.key("epub", 3L)
+        val stateKey = SearchIndexCheckpoint.key("epub", 3L)
         val previous = store.stateValue(stateKey)
         val result = indexer.index(3L, copy) as EpubIndexResult.Skipped
 
         assertEquals(EpubIndexSkipReason.TEXT_UNCHANGED, result.reason)
         assertEquals(1, store.replaceCount)
         assertEquals(1, store.stateWriteCount)
-        val refreshed = EpubIndexCheckpoint.decode(store.stateValue(stateKey))!!
+        val refreshed = SearchIndexCheckpoint.decode(store.stateValue(stateKey))!!
         assertEquals(copy.length(), refreshed.sourceSize)
         assertEquals(copy.lastModified(), refreshed.sourceMtime)
         assertEquals(previous!!.substringBefore(";size="), refreshed.encode().substringBefore(";size="))
@@ -136,7 +136,7 @@ class EpubSearchIndexerTest {
         val v1 = epub(TestEpubFactory.Chapter("a.xhtml", "<p>第一版</p>"))
         indexer.index(4L, v1)
         val snapshot = store.snapshot(4L)
-        val stateKey = EpubIndexCheckpoint.key("epub", 4L)
+        val stateKey = SearchIndexCheckpoint.key("epub", 4L)
         val stateValue = store.stateValue(stateKey)
 
         val v2 = epub(
@@ -186,7 +186,7 @@ class EpubSearchIndexerTest {
         assertTrue(failure is EpubIndexException)
         assertEquals(0, store.replaceCount)
         assertTrue(store.rows(6L).isEmpty())
-        assertNull(store.stateValue(EpubIndexCheckpoint.key("epub", 6L)))
+        assertNull(store.stateValue(SearchIndexCheckpoint.key("epub", 6L)))
     }
 
     @Test

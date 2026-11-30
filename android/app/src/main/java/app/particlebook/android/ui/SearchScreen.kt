@@ -126,7 +126,7 @@ fun SearchScreen(
             shape = MaterialTheme.shapes.extraLarge,
             placeholder = {
                 Text(
-                    text = "搜索已打开书籍的正文",
+                    text = "搜索已导入书籍的正文",
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -208,7 +208,7 @@ private fun IdlePanel(modifier: Modifier = Modifier) {
             .verticalScroll(rememberScrollState()),
     ) {
         Text(
-            text = "输入书名里的词、人物名或任意片段",
+            text = "输入人物名、章节名或正文里的任意片段",
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
         )
@@ -238,13 +238,15 @@ private fun IdlePanel(modifier: Modifier = Modifier) {
                 Spacer(Modifier.width(Spacing.xs))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "索引在打开书籍时建立",
+                        text = "已导入书籍会自动建索引",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Spacer(Modifier.height(Spacing.xxs))
                     Text(
-                        text = "没打开过的书还搜不到：打开一次后，正文才会加入本机索引。",
+                        text = "导入后在后台建立索引，不需要先打开书；索引完成前这本书暂时搜不到。" +
+                            "支持 EPUB / PDF / TXT / Markdown / FB2 / HTML；" +
+                            "PDF 只索引含文本层的页面，扫描件暂时搜不到。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -299,7 +301,7 @@ private fun EmptyBlock(query: String, modifier: Modifier = Modifier) {
             )
             Spacer(Modifier.height(Spacing.xs))
             Text(
-                text = "换个关键词试试。只有打开过的书会建立索引，没打开过的书还搜不到。",
+                text = "换个关键词试试。支持 EPUB / PDF / TXT / Markdown / FB2 / HTML；索引完成前这本书暂时搜不到。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,

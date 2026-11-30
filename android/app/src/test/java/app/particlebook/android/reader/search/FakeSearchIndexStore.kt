@@ -81,5 +81,20 @@ internal class FakeSearchIndexStore : SearchIndexStore {
 
     fun stateUpdatedAt(key: String): Long? = states[key]?.updatedAt
 
+    /** 直接写入原始 state，用来模拟旧算法版本或损坏的 checkpoint。 */
+    fun putRawState(key: String, value: String, updatedAt: Long = 0L) {
+        states[key] = IndexStateRow(key = key, value = value, updatedAt = updatedAt)
+    }
+
+    /**
+     * 模拟 LibraryRepository.deleteBook：search_documents 随外键 CASCADE 消失，
+     * index_state 按 "index:<docType>:<bookId>" 全部删除。
+     */
+    fun deleteBook(bookId: Long) {
+        val documentPrefix = bookId.toString() + "|"
+        documents.keys.filter { it.startsWith(documentPrefix) }.forEach { documents.remove(it) }
+        states.keys.filter { it.endsWith(":" + bookId) }.forEach { states.remove(it) }
+    }
+
     private fun prefix(bookId: Long, docType: String): String = bookId.toString() + "|" + docType + "|"
 }

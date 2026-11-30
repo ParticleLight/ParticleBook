@@ -43,4 +43,4 @@ enum class EpubIndexSkipReason {
 }
 
 /** 无法产出可索引文本（例如整本只有图片）——此时不写库，保留旧索引。 */
-class EpubIndexException(message: String, cause: Throwable? = null) : Exception(message, cause)
+class EpubIndexException(message: String, cause: Throwable? = null) : SearchIndexException(message, cause)

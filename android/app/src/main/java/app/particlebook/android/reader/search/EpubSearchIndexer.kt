@@ -1,20 +1,17 @@
 package app.particlebook.android.reader.search
 
-import app.particlebook.android.data.IndexStateRow
 import app.particlebook.android.data.SearchDocumentInput
-import app.particlebook.android.data.SearchIndexBatch
 import app.particlebook.android.data.SearchIndexStore
 import app.particlebook.android.reader.ReaderLocator
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
-import java.security.MessageDigest
 
 /**
  * EPUB → search_documents 的索引器（PB-006）。纯 JVM，不依赖 Compose/Android。
  *
  * 线程与事务：
- * - [index] 是 suspend，但内部是阻塞文件 IO；调用方负责放到 IO dispatcher（见 [EpubSearchIndexing]）；
+ * - [index] 是 suspend，但内部是阻塞文件 IO；调用方负责放到 IO dispatcher（见 [SearchIndexing]）；
  * - 抽取与哈希全在内存完成，落库只有 [SearchIndexStore.replaceIndex] 一次原子写：
  *   要么整本提交，要么回滚，搜索侧永远看不到半本书；
  * - 每个章节之间检查协程活跃性，取消发生在写库之前，不会留下部分索引。
@@ -25,32 +22,32 @@ import java.security.MessageDigest
  *
  * 空结果保护：整本抽不出文本时抛 [EpubIndexException]，不提交空批，
  * 避免把「解析失败」误当成「这本书没内容」而清掉已有索引。
+ *
+ * checkpoint 与哈希的实现在 [SearchIndexPipeline]：多格式共用同一套判等规则，
+ * 本类只保留「EPUB 怎么切章 + spine 诊断计数」这部分格式知识。
  */
 class EpubSearchIndexer(
-    private val store: SearchIndexStore,
+    store: SearchIndexStore,
     private val extractor: EpubTextExtractor = EpubTextExtractor(),
-    private val clock: () -> Long = System::currentTimeMillis,
+    clock: () -> Long = System::currentTimeMillis,
 ) {
+
+    private val pipeline = SearchIndexPipeline(store, clock)
 
     suspend fun index(bookId: Long, file: File): EpubIndexResult {
         require(bookId > 0L) { "bookId must be positive: " + bookId }
         require(file.isFile) { "epub file not found: " + file.path }
 
-        val sourceSize = file.length()
-        val sourceMtime = file.lastModified()
-        val stateKey = EpubIndexCheckpoint.key(DOC_TYPE, bookId)
-        val stored = store.indexState(stateKey)
-            ?.let { EpubIndexCheckpoint.decode(it.value) }
-            ?.takeIf { it.algorithm == ALGORITHM_VERSION }
-
+        val stored = pipeline.checkpoint(bookId, DOC_TYPE, ALGORITHM_VERSION)
         currentCoroutineContext().ensureActive()
-        if (stored != null && stored.matchesSource(sourceSize, sourceMtime)) {
+        if (pipeline.unchangedSource(stored, file)) {
+            val checkpoint = stored ?: error("unreachable: unchanged source without checkpoint")
             return EpubIndexResult.Skipped(
                 bookId = bookId,
                 reason = EpubIndexSkipReason.SOURCE_UNCHANGED,
-                textHash = stored.textHash,
-                documentCount = stored.documentCount,
-                indexedAt = stored.indexedAt,
+                textHash = checkpoint.textHash,
+                documentCount = checkpoint.documentCount,
+                indexedAt = checkpoint.indexedAt,
             )
         }
 
@@ -74,68 +71,38 @@ class EpubSearchIndexer(
                 rawText = chapter.text,
             )
         }
-        val textHash = documentHash(documents)
 
-        if (stored != null && stored.textHash == textHash) {
-            val refreshed = stored.copy(sourceSize = sourceSize, sourceMtime = sourceMtime)
-            store.putIndexState(listOf(IndexStateRow(stateKey, refreshed.encode(), clock())))
-            return EpubIndexResult.Skipped(
-                bookId = bookId,
-                reason = EpubIndexSkipReason.TEXT_UNCHANGED,
-                textHash = refreshed.textHash,
-                documentCount = refreshed.documentCount,
-                indexedAt = refreshed.indexedAt,
-            )
-        }
-
-        val indexedAt = clock()
-        val checkpoint = EpubIndexCheckpoint(
-            algorithm = ALGORITHM_VERSION,
-            textHash = textHash,
-            indexedAt = indexedAt,
-            spineChapterCount = extracted.spineEntryCount,
-            documentCount = documents.size,
-            sourceSize = sourceSize,
-            sourceMtime = sourceMtime,
-        )
-        // 单事务：删旧 + 插新 + checkpoint。异常在这里抛出时旧索引保持原样。
-        store.replaceIndex(
-            SearchIndexBatch(
+        return when (
+            val write = pipeline.commit(
                 bookId = bookId,
                 docType = DOC_TYPE,
+                algorithmVersion = ALGORITHM_VERSION,
+                file = file,
+                previous = stored,
                 documents = documents,
-                state = listOf(IndexStateRow(stateKey, checkpoint.encode(), indexedAt)),
-            ),
-        )
-        return EpubIndexResult.Indexed(
-            bookId = bookId,
-            documentCount = documents.size,
-            spineEntryCount = extracted.spineEntryCount,
-            skippedEmptyChapters = extracted.emptyChapterCount,
-            skippedBrokenChapters = extracted.brokenChapterCount,
-            duplicateSpineEntries = extracted.duplicateSpineEntryCount,
-            textHash = textHash,
-            indexedAt = indexedAt,
-            warnings = extracted.warnings,
-        )
-    }
+                unitCount = extracted.spineEntryCount,
+            )
+        ) {
+            is SearchIndexWrite.Unchanged -> EpubIndexResult.Skipped(
+                bookId = bookId,
+                reason = EpubIndexSkipReason.TEXT_UNCHANGED,
+                textHash = write.checkpoint.textHash,
+                documentCount = write.checkpoint.documentCount,
+                indexedAt = write.checkpoint.indexedAt,
+            )
 
-    /**
-     * 文档集合哈希：对每条文档的 docType/locator/rawText 做长度前缀 frame 后喂 SHA-256。
-     *
-     * 长度前缀避免「拼接歧义」——否则 (locator="ab", text="c") 和 (locator="a", text="bc")
-     * 会算出同一个哈希，导致改章节目录后错误跳过重建。前缀里带算法版本，
-     * 抽取规则变化时即使文本相同也会重建。
-     */
-    private fun documentHash(documents: List<SearchDocumentInput>): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        digest.updateFrame("epub-search-documents-v" + ALGORITHM_VERSION)
-        for (document in documents) {
-            digest.updateFrame(document.docType)
-            digest.updateFrame(document.locator)
-            digest.updateFrame(document.rawText)
+            is SearchIndexWrite.Replaced -> EpubIndexResult.Indexed(
+                bookId = bookId,
+                documentCount = write.checkpoint.documentCount,
+                spineEntryCount = extracted.spineEntryCount,
+                skippedEmptyChapters = extracted.emptyChapterCount,
+                skippedBrokenChapters = extracted.brokenChapterCount,
+                duplicateSpineEntries = extracted.duplicateSpineEntryCount,
+                textHash = write.checkpoint.textHash,
+                indexedAt = write.checkpoint.indexedAt,
+                warnings = extracted.warnings,
+            )
         }
-        return digest.digest().toHex()
     }
 
     companion object {
@@ -144,29 +111,5 @@ class EpubSearchIndexer(
 
         /** 抽取/分词/locator 规则版本；改动这些规则时 +1，强制全书重建。 */
         const val ALGORITHM_VERSION = 1
-    }
-}
-
-private fun MessageDigest.updateFrame(value: String) {
-    val bytes = value.toByteArray(Charsets.UTF_8)
-    val length = bytes.size
-    update(
-        byteArrayOf(
-            (length ushr 24).toByte(),
-            (length ushr 16).toByte(),
-            (length ushr 8).toByte(),
-            length.toByte(),
-        ),
-    )
-    update(bytes)
-}
-
-private const val HEX_DIGITS = "0123456789abcdef"
-
-private fun ByteArray.toHex(): String = buildString(size * 2) {
-    for (byte in this@toHex) {
-        val value = byte.toInt() and 0xFF
-        append(HEX_DIGITS[value ushr 4])
-        append(HEX_DIGITS[value and 0x0F])
     }
 }
