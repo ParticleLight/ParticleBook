@@ -131,6 +131,7 @@ import app.particlebook.android.reader.pdf.PdfTtsPage
 import app.particlebook.android.reader.pdf.perf.PdfNavSource
 import app.particlebook.android.reader.pdf.perf.PdfOrigin
 import app.particlebook.android.reader.pdf.perf.PdfPageCache
+import app.particlebook.android.reader.pdf.perf.PdfPagePrefetchPolicy
 import app.particlebook.android.reader.pdf.perf.PdfPresentWindow
 import app.particlebook.android.reader.pdf.perf.PdfReaderAttempt
 import app.particlebook.android.reader.pdf.perf.PdfSessionClosed
@@ -223,11 +224,9 @@ private fun pdfSearchHighlightColor(): Color {
     return role.copy(alpha = if (darkCanvas) SearchHighlightDarkAlpha else SearchHighlightLightAlpha)
 }
 
-/** 页位图缓存总字节上限 = min(48MB, 堆上限 / 8)：约 3–6 页 A4 位图，避免整本 PDF 常驻。 */
-private fun pageCacheLimitBytes(): Int {
-    val maxMemory = Runtime.getRuntime().maxMemory()
-    return min(48L * 1024 * 1024, maxMemory / 8).toInt()
-}
+/** 页位图缓存总字节上限 = min(48MB, 堆上限 / 16)：比审计前紧一档，避免整本 PDF 常驻。 */
+private fun pageCacheLimitBytes(): Int =
+    PdfPagePrefetchPolicy.cacheLimitBytes(Runtime.getRuntime().maxMemory())
 
 /**
  * 阅读器分派：PDF 走原生纵向连续滚动；EPUB 走原生 Canvas 分页；
@@ -794,9 +793,21 @@ private fun PdfReadingPane(
         pendingJump = null
     }
     val lifecycleOwner = LocalLifecycleOwner.current
+    // 前台门槛：预取只在 STARTED 期间跑。退到后台先置 false，预取 effect 随 key 变化重启并取消，
+    // 在途渲染的位图由 PdfPageCache 丢弃回收，不会「退到后台又长回一张」。
+    var readerForeground by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
     DisposableEffect(lifecycleOwner, book.id, listState, pageCount) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) saveVisibleProgress()
+            when (event) {
+                Lifecycle.Event.ON_START -> readerForeground = true
+                Lifecycle.Event.ON_STOP -> {
+                    readerForeground = false
+                    saveVisibleProgress()
+                }
+                else -> Unit
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -995,10 +1006,12 @@ private fun PdfReadingPane(
         // 渲染宽度三重取小：视口宽 / 按高度整页可见 / 单页 12MB 上限，横屏不会再把整页裁掉。
         val pageWidthPx = computeRenderWidthPx(viewportWidthPx, viewportHeightPx)
         val pageWidthDp = with(density) { pageWidthPx.toDp() }
+        // 缓存预算算一次就固定：堆上限在进程内不变，换宽度重建缓存也还是同一个数。
+        val pageCacheBudgetBytes = remember { pageCacheLimitBytes() }
         // 页位图 LRU 缓存：显式字节上限 + in-use 保护（正在显示的页不会被回收）。
         val pageCache = remember(attempt, pageWidthPx) {
             PdfPageCache<Bitmap>(
-                byteLimit = pageCacheLimitBytes(),
+                byteLimit = pageCacheBudgetBytes,
                 sizeOf = { it.allocationByteCount.toLong() },
                 recycle = Bitmap::recycle,
                 stat = { count, bytes -> Log.i(PERF_TAG, "PBPERF|phase=cache_stat|ms=0|extra=count:" + count + ",bytes:" + bytes) },
@@ -1030,6 +1043,12 @@ private fun PdfReadingPane(
             }
             appContext.registerComponentCallbacks(callbacks)
             onDispose { appContext.unregisterComponentCallbacks(callbacks) }
+        }
+        // 退到后台：预取页立刻归还，只留当前页（回来不重绘）；回到前台由预取 effect 重新补一页。
+        LaunchedEffect(pageCache, readerForeground) {
+            if (readerForeground) return@LaunchedEffect
+            Log.i(PERF_TAG, "PBPERF|phase=cache_release_prefetch|ms=0|extra=page:" + currentPage)
+            pageCache.trimExcept(currentPage)
         }
         // 文本层在独立 IO lane 打开，延后 600ms 避开首帧渲染。
         LaunchedEffect(attempt) {
@@ -1068,11 +1087,13 @@ private fun PdfReadingPane(
                 )
             }
         }
-        // 空闲时预取相邻 2 页；滚动中不插队，避免和当前页渲染抢同一条 PDF 线程。
-        LaunchedEffect(pageCache, currentPage, pageCount, listState.isScrollInProgress) {
-            if (listState.isScrollInProgress || pageCount <= 1) return@LaunchedEffect
-            attempt.prefetch(pageCache, pageWidthPx, currentPage + 1)
-            attempt.prefetch(pageCache, pageWidthPx, currentPage - 1)
+        // 空闲时只预取后一页（审计前的 ±1 两页 ≈ 23MiB 常驻）；滚动中不插队，避免和当前页渲染抢同一条 PDF 线程。
+        // 窗口边界全交给 PdfPagePrefetchPolicy：末页 / 单页 / 越界 / 预算为 0 返回空表，这里不写页数判断。
+        LaunchedEffect(pageCache, currentPage, pageCount, listState.isScrollInProgress, readerForeground) {
+            if (!readerForeground || listState.isScrollInProgress) return@LaunchedEffect
+            for (page in PdfPagePrefetchPolicy.prefetchTargets(currentPage, pageCount, pageCacheBudgetBytes)) {
+                attempt.prefetch(pageCache, pageWidthPx, page)
+            }
         }
         val chromeShiftPx = with(density) { 8.dp.roundToPx() }
         val chromeMotion = Motion.enterSpatial<androidx.compose.ui.unit.IntOffset>()

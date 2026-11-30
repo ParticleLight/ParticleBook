@@ -1007,6 +1007,8 @@ internal fun TextReaderScreen(
                         },
                         onCopy = { copyParagraph(current.paragraphs[target].text) },
                         onDismiss = { dismissAnnotationTools() },
+                        // 翻译用的就是本段正文：与复制同一个来源，避免"复制到的"和"翻出来的"不是同一段。
+                        translationText = { current.paragraphs[target].text },
                     )
                 }
             }

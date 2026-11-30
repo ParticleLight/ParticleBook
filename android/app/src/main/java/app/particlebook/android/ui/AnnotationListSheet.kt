@@ -5,23 +5,30 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -37,8 +44,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.particlebook.android.reader.AnnotationSearch
 import app.particlebook.android.reader.ReaderAnnotation
 import app.particlebook.android.reader.ReaderAnnotationType
 import java.text.SimpleDateFormat
@@ -167,7 +178,7 @@ internal fun annotationFilterCounts(
 }
 
 /**
- * 标注侧栏：EPUB 与 PDF 共用的列表。
+ * 标注侧栏：EPUB、PDF 与文本阅读器共用的列表，搜索原文或笔记并叠加类型筛选。
  *
  * 两侧的差异只有空态提示（选 EPUB 正文 vs 在 PDF 页面上长按拖动），
  * 因此由调用方传 [emptyHint]，其余（标题计数、导出入口、跳转/编辑/删除）完全一致。
@@ -195,6 +206,9 @@ internal fun AnnotationListSheet(
 ) {
     // 只影响列表显示；计数、导出入口仍然按全量 annotations，切筛选不会让导出消失。
     var filter by remember { mutableStateOf(AnnotationFilter.ALL) }
+    var query by remember { mutableStateOf("") }
+    val searched = remember(annotations, query) { AnnotationSearch.filter(annotations, query) }
+    val visible = remember(searched, filter) { filterAnnotations(searched, filter) }
     // 筛到某一类后把该类最后一条删掉，chip 会随计数归零消失；此时 filter 仍停在已消失的档位，
     // 列表永远空、又没有任何 chip 可以点回去 —— 用户只能关掉侧栏重开。计数一变就把越界的筛选拉回全部。
     LaunchedEffect(annotations, filter) {
@@ -210,11 +224,15 @@ internal fun AnnotationListSheet(
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         ImmersiveDialogWindow()
+        // 使用弹层自己的焦点与输入连接，避免搜索动作仍操作背后的阅读器窗口。
+        val keyboard = LocalSoftwareKeyboardController.current
+        val focusManager = LocalFocusManager.current
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .navigationBarsPadding()
-                .heightIn(max = 560.dp),
+                .heightIn(max = 640.dp),
         ) {
             Row(
                 modifier = Modifier
@@ -225,6 +243,8 @@ internal fun AnnotationListSheet(
                 Text(
                     text = "标注（" + annotations.size + "）",
                     style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .weight(1f)
                         .padding(vertical = Spacing.sm),
@@ -233,7 +253,7 @@ internal fun AnnotationListSheet(
                     TextButton(
                         onClick = onExport,
                         modifier = Modifier.heightIn(min = Spacing.minTouchTarget),
-                    ) { Text("导出") }
+                    ) { Text("导出全部") }
                 }
             }
             when {
@@ -268,6 +288,31 @@ internal fun AnnotationListSheet(
                     )
                 }
                 else -> {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = Spacing.lg, vertical = Spacing.xs),
+                        singleLine = true,
+                        label = { Text("搜索标注") },
+                        placeholder = { Text("原文或笔记") },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = {
+                            keyboard?.hide()
+                            focusManager.clearFocus()
+                        }),
+                        trailingIcon = if (query.isEmpty()) null else {
+                            {
+                                IconButton(
+                                    onClick = { query = "" },
+                                    modifier = Modifier.size(Spacing.minTouchTarget),
+                                ) {
+                                    Icon(Icons.Filled.Close, contentDescription = "清除标注搜索")
+                                }
+                            }
+                        },
+                    )
                     // 只有一种可筛类型时筛选没有信息量，整行不出现（避免「全部 N / 高亮 N」两个等价 chip）。
                     val typeCounts = remember(annotations) { annotationFilterCounts(annotations) }
                     if (typeCounts.size >= 2) {
@@ -277,19 +322,34 @@ internal fun AnnotationListSheet(
                             onSelect = { filter = it },
                         )
                     }
-                    val visible = filterAnnotations(annotations, filter)
-                    if (visible.isEmpty()) {
+                    if (query.isNotBlank()) {
+                        val summary = when {
+                            searched.isEmpty() -> "没有匹配，试试换词或清除搜索"
+                            visible.isEmpty() -> "当前类型无匹配，试试“全部”"
+                            else -> "搜索命中 " + searched.size + " 条 · 当前显示 " + visible.size + " 条"
+                        }
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.xs),
+                        )
+                    }
+                    if (visible.isEmpty() && query.isBlank()) {
                         // 不能复用 emptyHint：那句讲的是「怎么新建标注」，这里只是当前筛选没有命中。
                         Text(
                             text = "这个筛选下没有标注",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(Spacing.lg),
                         )
-                    } else {
+                    } else if (visible.isNotEmpty()) {
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .weight(1f, fill = false),
+                                .weight(1f, fill = false)
+                                .heightIn(min = 96.dp),
                         ) {
                             items(visible) { annotation ->
                                 AnnotationRow(
@@ -312,23 +372,23 @@ internal fun AnnotationListSheet(
 /**
  * 顶部筛选行：「全部 N」+ 当前列表里出现过的类型。
  *
- * 用 [FlowRow] 而不是 [Row]：4 个带数字的 chip 在 320dp 宽屏上会溢出被裁掉，
- * 换行比横向滚动更容易发现（同 ui/FindScreen.kt:1261 的 chip 组写法）。
+ * 类型 chip 保持一行横向滚动：200% 字体与输入法打开时不额外吞掉列表高度，
+ * 溢出的选项仍可通过横向滑动访问。
  * chip 高度走 [Spacing.xl] 锚点，和 m3-audit 的触摸目标规范一致。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AnnotationFilterRow(
     options: List<Pair<AnnotationFilter, Int>>,
     selected: AnnotationFilter,
     onSelect: (AnnotationFilter) -> Unit,
 ) {
-    FlowRow(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
             .padding(horizontal = Spacing.lg),
         horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         options.forEach { (filter, count) ->
             FilterChip(

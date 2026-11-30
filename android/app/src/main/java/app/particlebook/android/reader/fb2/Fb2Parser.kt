@@ -290,8 +290,13 @@ internal object Fb2Parser {
         val factory = DocumentBuilderFactory.newInstance()
         factory.isNamespaceAware = true
         factory.isValidating = false
-        factory.isXIncludeAware = false
-        factory.isExpandEntityReferences = false
+        // Harmony（Android 12/API 31 的 org.apache.harmony.xml.parsers）在
+        // setXIncludeAware(false) 上直接抛 UnsupportedOperationException
+        // （"This parser does not support specification \"Unknown\" version \"0.0\""）。
+        // 这两个开关的默认值本来就是 false，能设就设，不能设也不影响安全边界：
+        // DOCTYPE/外部实体由 harden() 与空 EntityResolver 兜底。
+        runCatching { factory.isXIncludeAware = false }
+        runCatching { factory.isExpandEntityReferences = false }
         harden(factory)
         val builder = try {
             factory.newDocumentBuilder()
