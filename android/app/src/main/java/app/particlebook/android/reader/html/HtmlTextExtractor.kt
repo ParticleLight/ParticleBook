@@ -41,8 +41,15 @@ internal object HtmlTextExtractor {
      *
      * [baseDir] 是相对 src 的基准目录（这本书所在的目录）：给了才解析相对路径，
      * 同时充当目录逃逸检查的边界；不给时相对路径一律跳过，绝对路径照常接受。
+     *
+     * [imageResolver] 是容器格式（MOBI）的图片旁路，见 [HtmlImageResolver]：
+     * 它在路径逻辑之前被询问，返回 null 就退回下面的默认解析，所以传不传它都不影响 HTML / FB2。
      */
-    fun extract(html: String, baseDir: File? = null): List<TextParagraph> = Scanner(html, baseDir).scan()
+    fun extract(
+        html: String,
+        baseDir: File? = null,
+        imageResolver: HtmlImageResolver? = null,
+    ): List<TextParagraph> = Scanner(html, baseDir, imageResolver).scan()
 
     /** 块级元素：开始与结束都切段；h1..h6 同时给段落带上标题层级。 */
     private val BLOCK_ELEMENTS = setOf(
@@ -123,7 +130,11 @@ private const val LINE_BREAK_ELEMENT = "br"
      *
      * [baseDir] 只服务 `<img src="相对路径">`：相对它解析，越界（`../` 或指向目录外的绝对路径）就丢图。
      */
-    private class Scanner(private val source: String, private val baseDir: File?) {
+    private class Scanner(
+        private val source: String,
+        private val baseDir: File?,
+        private val imageResolver: HtmlImageResolver?,
+    ) {
 
         private val out = ArrayList<TextParagraph>()
 
@@ -378,8 +389,16 @@ private const val LINE_BREAK_ELEMENT = "br"
          */
         private fun appendImage(nameEnd: Int, tagEnd: Int) {
             val attributes = parseAttributes(nameEnd, tagEnd)
+            val alt = attributes[ATTRIBUTE_ALT].orEmpty()
+            // 容器格式的图先问 resolver；它不认的 src（比如 data: / 相对路径）再走默认逻辑。
+            val resolved = imageResolver?.resolve(HtmlImage(attributes[ATTRIBUTE_SRC], alt, attributes))
+            if (resolved != null) {
+                flush()
+                out.add(TextParagraph(text = "", image = resolved))
+                return
+            }
             val src = attributes[ATTRIBUTE_SRC] ?: return
-            val image = imageOf(src, attributes[ATTRIBUTE_ALT].orEmpty()) ?: return
+            val image = imageOf(src, alt) ?: return
             flush()
             out.add(TextParagraph(text = "", image = image))
         }
