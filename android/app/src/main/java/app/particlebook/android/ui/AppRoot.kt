@@ -71,7 +71,9 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
@@ -89,6 +91,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -118,6 +122,7 @@ import app.particlebook.android.ui.discover.CategoryListScreen
 import app.particlebook.android.ui.discover.DiscoverRepositoryProvider
 import app.particlebook.android.ui.discover.PopularScreen
 import app.particlebook.android.ui.shelf.ShelfSelectionScope
+import app.particlebook.android.zlib.ZlibClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -295,6 +300,8 @@ fun ParticleBookApp(
     viewIntentToken: Long = 0L,
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
     val preferences = remember { AppPreferences(context) }
     var themeModeName by rememberSaveable { mutableStateOf(preferences.themeMode.name) }
     val themeMode = AppThemeMode.entries.firstOrNull { it.name == themeModeName } ?: AppThemeMode.System
@@ -345,6 +352,10 @@ fun ParticleBookApp(
     val appContext = context.applicationContext
     val accountViewModel = remember(scope, appContext) {
         ZlibAccountViewModel(scope, appContext)
+    }
+    // 请求与结果随外壳存活，离开 Z-Library 再回来不重查、不丢已加载页。
+    val zlibSearchViewModel = remember(scope, appContext) {
+        ZlibSearchViewModel(scope, ZlibClient.get(appContext))
     }
     // P1.5 发现面：数据源由 discover 包提供（zlib 落地前是“接入中”占位，不造假数据）。
     val discoverRepository = remember(appContext) { DiscoverRepositoryProvider.create(appContext) }
@@ -736,12 +747,19 @@ fun ParticleBookApp(
         val compactLandscape =
             configuration.screenWidthDp >= 600 && configuration.screenHeightDp < 480
 
-        // 主 tab 外壳永远保持组合：二级页与阅读器都是叠层，返回时书架/发现页/设置页的
-        // 滚动位置、搜索词、选中态原样保留（§11.7 页面状态保持）。
+        // 主 tab 外壳始终保留；每个 tab 的内容由 MainTabContent 按独立状态槽保存，
+        // 二级页与阅读器都是叠层，返回时书架/Z-Library/设置页的滚动位置、搜索词、选中态原样保留（§11.7）。
         AppShell(
             compactLandscape = compactLandscape,
             tabIndex = tabIndex,
-            onTabSelected = { tabIndex = it },
+            reduceMotion = reduceMotion,
+            onTabSelected = { next ->
+                if (next != tabIndex) {
+                    focusManager.clearFocus(force = true)
+                    keyboard?.hide()
+                    tabIndex = next
+                }
+            },
             snackbarHostState = snackbarHostState,
             selectionMode = selectionMode,
             canDelete = selectedIds.isNotEmpty(),
@@ -749,8 +767,8 @@ fun ParticleBookApp(
             onBookInfo = selectedIds.singleOrNull()?.let { id ->
                 { detailBookId = id }
             },
-        ) {
-            when (tabIndex) {
+        ) { tab ->
+            when (tab) {
                 0 -> LibraryScreen(
                     books = books,
                     loading = store.loading,
@@ -807,6 +825,7 @@ fun ParticleBookApp(
 
                 1 -> DiscoverScreen(
                     account = accountViewModel.account,
+                    viewModel = zlibSearchViewModel,
                     onLoginClick = { openLogin() },
                     onLogout = { accountViewModel.logout() },
                     onDownloadsClick = { pushRoute("downloads") },
@@ -1312,9 +1331,10 @@ private fun ZlibDownloadCardsHost(
  * 多选时底部换成 SelectionBar（横屏 rail 仍显示）。
  */
 @Composable
-private fun AppShell(
+internal fun AppShell(
     compactLandscape: Boolean,
     tabIndex: Int,
+    reduceMotion: Boolean,
     onTabSelected: (Int) -> Unit,
     snackbarHostState: SnackbarHostState,
     selectionMode: Boolean,
@@ -1322,11 +1342,26 @@ private fun AppShell(
     onDelete: () -> Unit,
     /** 单选时的「书籍信息」动作；多选或空选传 null（按钮禁用，不隐藏，避免底栏宽度跳动）。 */
     onBookInfo: (() -> Unit)?,
-    content: @Composable () -> Unit,
+    content: @Composable (Int) -> Unit,
 ) {
-    // 横竖屏走两套完全不同的布局树：没有 SaveableStateHolder 时 content() 的 rememberSaveable
-    // 会随槽位消失，搜索/滚动/面板开关在旋转后回到默认值。排序与筛选已上提到 AppRoot，不依赖这里。
+    // 横竖屏走两套完全不同的布局树：contentStateHolder 让 rotate 后各 tab 的 rememberSaveable
+    // 仍能恢复；MainTabContent 再按 tab 分槽，切 tab 时滚动/搜索/面板状态不会串页。
+    // 排序与筛选已上提到 AppRoot，不依赖这里。
     val contentStateHolder = rememberSaveableStateHolder()
+    val currentTab by rememberUpdatedState(tabIndex)
+    val currentReduceMotion by rememberUpdatedState(reduceMotion)
+    val currentContent by rememberUpdatedState(content)
+    // 同一组合实例在 rail / 胶囊布局之间移动，保留 rememberSaveable 的子级位置键。
+    val movableMainTabContent = remember(contentStateHolder) {
+        movableContentOf {
+            MainTabContent(
+                tabIndex = currentTab,
+                stateHolder = contentStateHolder,
+                reduceMotion = currentReduceMotion,
+                content = currentContent,
+            )
+        }
+    }
     if (compactLandscape) {
         // 整个区域先避让右侧系统栏（横屏三键导航是右侧竖条）：顶栏 / FAB 都在这个 Row 里，
         // 这样 FAB 不会被导航条压住；insets 在这里被消费，子级不会重复加内边距。
@@ -1376,7 +1411,7 @@ private fun AppShell(
                         .fillMaxSize()
                         .padding(bottom = innerPadding.calculateBottomPadding()),
                 ) {
-                    contentStateHolder.SaveableStateProvider("app-shell-content") { content() }
+                    movableMainTabContent()
                 }
             }
         }
@@ -1400,7 +1435,7 @@ private fun AppShell(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
                     ),
             ) {
-                contentStateHolder.SaveableStateProvider("app-shell-content") { content() }
+                movableMainTabContent()
                 if (!selectionMode) {
                     NavCapsule(
                         tabIndex = tabIndex,

@@ -373,8 +373,17 @@ internal fun LibraryScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(searchActive) {
-        if (searchActive) focusRequester.requestFocus()
+    // 焦点只由搜索入口触发，恢复搜索草稿/切回书架时不自动弹出键盘。
+    var searchFocusRequested by remember { mutableStateOf(false) }
+    val openSearch: () -> Unit = {
+        searchActive = true
+        searchFocusRequested = true
+    }
+    LaunchedEffect(searchFocusRequested, searchActive, selectionMode) {
+        if (searchFocusRequested) {
+            if (searchActive && !selectionMode) focusRequester.requestFocus()
+            searchFocusRequested = false
+        }
     }
 
     // 阅读状态直接读书架已在用的进度快照（ReadingProgress.snapshots 的 value），不另建全局流：
@@ -590,7 +599,7 @@ internal fun LibraryScreen(
                         title = { Text("书架", style = MaterialTheme.typography.titleLarge) },
                         actions = {
                             LibraryTopBarActions(
-                                onSearchClick = { searchActive = true },
+                                onSearchClick = openSearch,
                                 onStartSelectionMode = onStartSelectionMode,
                                 onRetry = onRetry,
                                 onImportClick = onImportClick,
@@ -606,7 +615,7 @@ internal fun LibraryScreen(
                     else -> ShelfTopBar(
                         collapsed = scrolled.value,
                         onFilterClick = { sortSheetOpen = true },
-                        onSearchClick = { searchActive = true },
+                        onSearchClick = openSearch,
                         onStartSelectionMode = onStartSelectionMode,
                         onRetry = onRetry,
                         onImportClick = onImportClick,
@@ -942,33 +951,38 @@ internal fun LibraryScreen(
 
 // ---------------------------------------------------------------- 首页三段
 
-/** 首屏前 8 项的 stagger 进入（§17.1.5）：延迟 35ms×index，淡入 + 上移 14dp；滚回不重播。 */
+/** 首屏前 8 项的 stagger 进入（§17.1.5）：延迟 35ms×index，淡入 + 上移 14dp；恢复可见项的入场状态。 */
 @Composable
-private fun StaggeredAppear(index: Int, content: @Composable () -> Unit) {
+internal fun StaggeredAppear(
+    index: Int,
+    reduceMotion: Boolean = Motion.isReducedMotion(LocalContext.current),
+    content: @Composable () -> Unit,
+) {
     // 无障碍：系统移除动画时直接静态呈现，不做位移/淡入。
-    val reduceMotion = Motion.isReducedMotion(LocalContext.current)
     val animate = index < 8 && !reduceMotion
-    var appeared by remember { mutableStateOf(!animate) }
-    LaunchedEffect(Unit) {
-        if (animate) {
+    // LazyGrid 与主界面离屏后都可能回收组合；已入场的书卡恢复时直接呈现。
+    var appeared by rememberSaveable { mutableStateOf(!animate) }
+    LaunchedEffect(animate) {
+        if (animate && !appeared) {
             delay(Motion.staggerDelay(index))
-            appeared = true
         }
+        appeared = true
     }
+    val visible = appeared || !animate
     val alpha by animateFloatAsState(
-        targetValue = if (appeared) 1f else 0f,
+        targetValue = if (visible) 1f else 0f,
         animationSpec = Motion.enterFade<Float>(),
         label = "staggerAlpha",
     )
     val shift by animateFloatAsState(
-        targetValue = if (appeared) 0f else 14f,
+        targetValue = if (visible) 0f else 14f,
         animationSpec = Motion.enterSpatial<Float>(),
         label = "staggerShift",
     )
     Box(
         Modifier.graphicsLayer {
-            this.alpha = alpha
-            translationY = shift * density
+            this.alpha = if (animate) alpha else 1f
+            translationY = if (animate) shift * density else 0f
         },
     ) {
         content()

@@ -339,6 +339,33 @@ class ZlibSearchViewModelRaceTest {
         assertEquals("旧第 2 页结果不得追加", 1, state.books.size)
     }
 
+    @Test
+    fun repeatedSearchGetsNewResultIdentityEvenForSameQuery() {
+        val vm = newViewModel(FakeSearchSource())
+        vm.search(FAST)
+        waitUntil("first search did not succeed") { vm.state is ZlibSearchState.Success }
+        val first = (vm.state as ZlibSearchState.Success).resultId
+        vm.search(FAST)
+        waitUntil("same-query search did not replace results") {
+            (vm.state as? ZlibSearchState.Success)?.resultId?.let { it != first } == true
+        }
+        assertEquals(FAST, (vm.state as ZlibSearchState.Success).query)
+    }
+
+    @Test
+    fun paginationStateChangesKeepResultIdentity() {
+        val vm = newViewModel(FakeSearchSource())
+        vm.search(PAGE2_FAIL)
+        waitUntil("first page did not succeed") { vm.state is ZlibSearchState.Success }
+        val first = (vm.state as ZlibSearchState.Success).resultId
+        vm.loadNextPage()
+        waitUntil("next-page error did not settle") {
+            (vm.state as? ZlibSearchState.Success)?.loadMoreError != null
+        }
+        assertEquals(first, (vm.state as ZlibSearchState.Success).resultId)
+        assertEquals(first, (vm.state as ZlibSearchState.Success).copy(page = 2).resultId)
+    }
+
     private fun hostOf(url: String): String = url.substringAfter("://", url).substringBefore('/')
 
     private fun newViewModel(source: ZlibSearchSource): ZlibSearchViewModel =

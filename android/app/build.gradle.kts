@@ -20,6 +20,8 @@ android {
         versionName = "2.2.1-p0"
         // AGP uses this value to rewrite the instrumentation name in the merged test manifest.
         testInstrumentationRunner = when {
+            providers.gradleProperty("pbMainTabComposeTests").orNull == "true" ->
+                "androidx.test.runner.AndroidJUnitRunner"
             providers.gradleProperty("pbFb2DoctypeTests").orNull == "true" ->
                 "app.particlebook.android.reader.fb2.Fb2DoctypeInstrumentation"
             providers.gradleProperty("pbAnnotationRemovalTests").orNull == "true" ->
@@ -95,5 +97,9 @@ dependencies {
     implementation("org.slf4j:slf4j-nop:1.7.36")
     // JVM 单测：Gradle 9 发行版不再自带 junit jar，改用正式坐标（首次在线拉一次，之后走离线缓存）
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation(platform("androidx.compose:compose-bom:2026.11.01"))
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

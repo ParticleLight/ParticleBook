@@ -104,6 +104,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun DiscoverScreen(
     account: ZAccount?,
+    viewModel: ZlibSearchViewModel,
     onLoginClick: () -> Unit,
     onLogout: () -> Unit,
     onDownloadsClick: () -> Unit,
@@ -122,13 +123,10 @@ fun DiscoverScreen(
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val context = LocalContext.current
-    // ZlibClient 单例带 Application Context：镜像缓存（SharedPreferences）与 DEBUG 本地代理兜底才生效。
     val appContext = context.applicationContext
-    val viewModel = remember(scope, appContext) {
-        ZlibSearchViewModel(scope, ZlibClient.get(appContext))
-    }
     val state = viewModel.state
     val listState = rememberLazyListState()
+    var displayedResultId by rememberSaveable { mutableStateOf<String?>(null) }
     // P0-1：列表底边留白要盖过胶囊上沿（124dp；200% 字号胶囊 72dp → 132dp）。
     val bottomInset = if (LocalDensity.current.fontScale >= 1.3f) {
         Spacing.listBottomInsetLarge
@@ -433,8 +431,13 @@ fun DiscoverScreen(
                 )
 
                 is ZlibSearchState.Success -> {
-                    // 新查询/新分类的结果回来时回到列表顶部；翻页（同 query+category）不会重触发。
-                    LaunchedEffect(current.query, current.category) { listState.scrollToItem(0) }
+                    // 新结果才回顶：回到同一页或追加分页时保留滚动，同词重搜仍会回顶。
+                    LaunchedEffect(current.resultId) {
+                        if (displayedResultId != current.resultId) {
+                            listState.scrollToItem(0)
+                            displayedResultId = current.resultId
+                        }
+                    }
                     LazyColumn(
                         state = listState,
                         modifier = Modifier

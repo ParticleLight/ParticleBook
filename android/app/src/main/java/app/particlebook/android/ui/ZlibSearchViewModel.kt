@@ -18,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URI
+import java.util.UUID
 
 /** Z-Library 搜索结果页状态机（spec §3）。 */
 sealed interface ZlibSearchState {
@@ -45,6 +46,8 @@ sealed interface ZlibSearchState {
         val category: String? = null,
         /** 翻页失败的原始错误 kind（B5：NO_MIRROR 时也要触发全失败 banner）；空/成功时为 null。 */
         val loadMoreKindLabel: String? = null,
+        /** 一次首屏结果的身份；翻页 copy 保留它，同词重搜也会生成新身份。 */
+        val resultId: String = UUID.randomUUID().toString(),
     ) : ZlibSearchState
 }
 
@@ -71,7 +74,7 @@ internal class ZlibClientSearchSource(private val client: ZlibClient) : ZlibSear
 /**
  * Z-Library 搜索状态持有者。
  * 项目没有 androidx.lifecycle:viewmodel 依赖（离线环境不能加），所以这里是一个普通类：
- * 由 Composable 用 remember 持有，协程跑在传入的 composition scope 上，离开页面自动取消。
+ * 由应用外壳用 remember 持有，协程随外壳存活；切换主界面保留请求、结果与筛选。
  * 网络 + HTML 解析一律 withContext(Dispatchers.IO)，主线程只读状态和打日志。
  *
  * 并发语义（T6）：每次 search/searchCategory/resetToIdle 都自增 [requestId]，网络返回后
@@ -87,7 +90,7 @@ class ZlibSearchViewModel internal constructor(
         Log.w(tag, message, error)
     },
 ) {
-    /** 生产构造：FindScreen 调用点保持不变。 */
+    /** 生产构造：由应用外壳注入作用域与客户端。 */
     constructor(scope: CoroutineScope, client: ZlibClient) : this(scope, ZlibClientSearchSource(client))
 
     var state by mutableStateOf<ZlibSearchState>(ZlibSearchState.Idle)
